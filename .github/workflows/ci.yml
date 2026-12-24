@@ -117,6 +117,70 @@ jobs:
 
               curl -fsS http://127.0.0.1:9101/metrics | grep -q 'kyrax_is_live_network 0'
               echo "Docker devnet peer topology and finalized block hash agreement verified"
+
+              # Enforce a real 2+2 network-layer split using separate Docker bridge networks.
+              # Nodes 1/2 remain on the Compose network; nodes 3/4 are moved to an isolated bridge.
+              compose_net=$(docker inspect kyrax-node-1 --format '{{range $name, $cfg := .NetworkSettings.Networks}}{{$name}}{{end}}')
+              if [ -z "${compose_net}" ]; then
+                echo "Could not determine Compose bridge network"
+                exit 1
+              fi
+              docker network create kyrax-partition-side-b
+              docker network connect kyrax-partition-side-b kyrax-node-3
+              docker network connect kyrax-partition-side-b kyrax-node-4
+              docker network disconnect "${compose_net}" kyrax-node-3
+              docker network disconnect "${compose_net}" kyrax-node-4
+
+              # Allow in-flight messages/QCs to drain, then take a stable post-cut baseline.
+              sleep 6
+              p1=$(curl -fsS http://127.0.0.1:26657/status | jq -r .connected_peers)
+              p2=$(curl -fsS http://127.0.0.1:26667/status | jq -r .connected_peers)
+              p3=$(curl -fsS http://127.0.0.1:26677/status | jq -r .connected_peers)
+              p4=$(curl -fsS http://127.0.0.1:26687/status | jq -r .connected_peers)
+              if [ "${p1}" -ne 1 ] || [ "${p2}" -ne 1 ] || [ "${p3}" -ne 1 ] || [ "${p4}" -ne 1 ]; then
+                echo "Expected isolated 2+2 peer groups (one peer per node); got ${p1},${p2},${p3},${p4}"
+                docker compose --profile devnet logs --tail=100
+                exit 1
+              fi
+
+              h1_before=$(curl -fsS http://127.0.0.1:26657/status | jq -r .finalized_height)
+              h2_before=$(curl -fsS http://127.0.0.1:26667/status | jq -r .finalized_height)
+              h3_before=$(curl -fsS http://127.0.0.1:26677/status | jq -r .finalized_height)
+              h4_before=$(curl -fsS http://127.0.0.1:26687/status | jq -r .finalized_height)
+              sleep 6
+              h1_after=$(curl -fsS http://127.0.0.1:26657/status | jq -r .finalized_height)
+              h2_after=$(curl -fsS http://127.0.0.1:26667/status | jq -r .finalized_height)
+              h3_after=$(curl -fsS http://127.0.0.1:26677/status | jq -r .finalized_height)
+              h4_after=$(curl -fsS http://127.0.0.1:26687/status | jq -r .finalized_height)
+              if [ "${h1_before}" -ne "${h1_after}" ] || [ "${h2_before}" -ne "${h2_after}" ] || [ "${h3_before}" -ne "${h3_after}" ] || [ "${h4_before}" -ne "${h4_after}" ]; then
+                echo "A 2+2 partition advanced finality after the drain window: before=${h1_before},${h2_before},${h3_before},${h4_before}; after=${h1_after},${h2_after},${h3_after},${h4_after}"
+                docker compose --profile devnet logs --tail=100
+                exit 1
+              fi
+              echo "Docker network-layer 2+2 split: peer isolation and no post-drain finality verified"
+
+              # Heal the partition and require all four validators to reconnect and agree again.
+              docker network connect "${compose_net}" kyrax-node-3
+              docker network connect "${compose_net}" kyrax-node-4
+              docker network disconnect kyrax-partition-side-b kyrax-node-3
+              docker network disconnect kyrax-partition-side-b kyrax-node-4
+              for i in $(seq 1 40); do
+                p1=$(curl -fsS http://127.0.0.1:26657/status | jq -r .connected_peers || echo 0)
+                p2=$(curl -fsS http://127.0.0.1:26667/status | jq -r .connected_peers || echo 0)
+                p3=$(curl -fsS http://127.0.0.1:26677/status | jq -r .connected_peers || echo 0)
+                p4=$(curl -fsS http://127.0.0.1:26687/status | jq -r .connected_peers || echo 0)
+                if [ "${p1}" -eq 3 ] && [ "${p2}" -eq 3 ] && [ "${p3}" -eq 3 ] && [ "${p4}" -eq 3 ]; then
+                  break
+                fi
+                sleep 1
+              done
+              if [ "${p1}" -ne 3 ] || [ "${p2}" -ne 3 ] || [ "${p3}" -ne 3 ] || [ "${p4}" -ne 3 ]; then
+                echo "Validators did not restore full peer mesh after healing: ${p1},${p2},${p3},${p4}"
+                docker compose --profile devnet logs --tail=100
+                exit 1
+              fi
+              docker network rm kyrax-partition-side-b
+              echo "Docker network partition healed: all four validators restored the full peer mesh"
               exit 0
             fi
             sleep 1
