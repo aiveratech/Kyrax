@@ -6,7 +6,7 @@
 //! NOTE: Concrete TCP/QUIC socket transport, encrypted handshake (Noise/TLS), and Kademlia
 //! peer discovery remain planned for live multi-host testnet deployment.
 
-use kyrax_consensus::{QuorumCertificate, SignedConsensusVote};
+use kyrax_consensus::{QuorumCertificate, QuorumModel, SignedConsensusVote};
 use kyrax_types::{BlockHeight, ChainId, Hash256, Round};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -145,14 +145,24 @@ impl FutureMessageBuffer {
         self.total_count == 0
     }
 
-    /// Buffers a verified future vote if it falls within horizon and memory limits.
+    /// Cryptographically verifies `vote` (`chain_id`, Ed25519 signature, derived address, and
+    /// active membership in `model`) BEFORE checking horizon/capacity and buffering.
     /// Exact duplicates in the same slot are ignored idempotently.
     pub fn push(
         &mut self,
+        expected_chain_id: &ChainId,
+        model: &QuorumModel,
         current_height: BlockHeight,
         current_round: Round,
         vote: SignedConsensusVote,
     ) -> Result<(), NetworkError> {
+        // Mandatory verification before trusting or storing any untrusted network vote
+        vote.verify(expected_chain_id)
+            .map_err(|_| NetworkError::InvalidConsensusMessage)?;
+        if model.active_power_of(&vote.vote.voter) == 0 {
+            return Err(NetworkError::UnauthorizedValidator);
+        }
+
         let target_h = vote.vote.height;
         let target_r = vote.vote.round;
         if target_h < current_height || (target_h == current_height && target_r <= current_round) {
@@ -231,27 +241,54 @@ pub enum NetworkError {
     MessageTooFarAhead,
     #[error("future message buffer capacity reached")]
     BufferFull,
+    #[error("consensus vote failed signature or chain_id verification before buffering")]
+    InvalidConsensusMessage,
+    #[error("consensus vote sender is not an active validator")]
+    UnauthorizedValidator,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kyrax_consensus::{ConsensusVote, VotePhase};
+    use kyrax_consensus::{ConsensusVote, ValidatorInfo, VotePhase};
     use kyrax_cryptography::KeyPair;
 
-    fn signed_future_vote(height: BlockHeight, round: Round, hash_byte: u8) -> SignedConsensusVote {
-        let kp = KeyPair::generate();
-        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+    fn test_chain_id() -> ChainId {
+        ChainId::new("kyrax-local-devnet-0").unwrap()
+    }
+
+    fn make_model_and_keys(count: usize) -> (QuorumModel, Vec<KeyPair>) {
+        let keys: Vec<KeyPair> = (0..count).map(|_| KeyPair::generate()).collect();
+        let model = QuorumModel::new(
+            keys.iter()
+                .map(|kp| ValidatorInfo {
+                    address: kp.public_key().derive_address(),
+                    voting_power: 1,
+                    active: true,
+                })
+                .collect(),
+        )
+        .unwrap();
+        (model, keys)
+    }
+
+    fn sign_vote(
+        chain_id: &ChainId,
+        kp: &KeyPair,
+        height: BlockHeight,
+        round: Round,
+        hash_byte: u8,
+    ) -> SignedConsensusVote {
         SignedConsensusVote::sign_with(
             ConsensusVote {
-                chain_id,
+                chain_id: chain_id.clone(),
                 height,
                 round,
                 phase: VotePhase::Prepare,
                 block_hash: Hash256::from_bytes([hash_byte; 32]),
                 voter: kp.public_key().derive_address(),
             },
-            &kp,
+            kp,
         )
         .unwrap()
     }
@@ -283,38 +320,105 @@ mod tests {
             limiter.check_message(&p1, 100),
             Err(NetworkError::RateLimited)
         );
-        // Next second resets quota
+        // Next second resets quota and allows new messages
         assert!(limiter.check_message(&p1, 101).is_ok());
         assert!(limiter.check_message(&p2, 101).is_ok());
         assert_eq!(
             limiter.check_message(&p3, 101),
             Err(NetworkError::MaxPeersExceeded)
         );
+        // Pruning stale windows keeps active ones intact and frees space once expired
         limiter.prune_older_than(101);
         assert_eq!(limiter.tracked_peer_count(), 2);
+        limiter.prune_older_than(102);
+        assert_eq!(limiter.tracked_peer_count(), 0);
+        assert!(limiter.check_message(&p3, 102).is_ok());
     }
 
     #[test]
-    fn future_buffer_deduplicates_bounds_horizon_and_drains_ready() {
-        let mut buf = FutureMessageBuffer::new(2, 3, 4, 2);
-        let v_r1 = signed_future_vote(10, 1, 0x11);
-        assert!(buf.push(10, 0, v_r1.clone()).is_ok());
-        // Duplicate ignored without consuming capacity
-        assert!(buf.push(10, 0, v_r1.clone()).is_ok());
+    fn future_buffer_verifies_before_insert_bounds_capacity_and_drains_ready() {
+        let chain_id = test_chain_id();
+        let other_chain = ChainId::new("kyrax-other-net").unwrap();
+        let (model, keys) = make_model_and_keys(4);
+        let outsider = KeyPair::generate();
+        let mut buf = FutureMessageBuffer::new(2, 3, 2, 2);
+
+        // 1. Forged signature MUST be rejected before entering buffer
+        let mut forged = sign_vote(&chain_id, &keys[0], 10, 1, 0x11);
+        forged.vote.block_hash = Hash256::from_bytes([0x99; 32]);
+        assert_eq!(
+            buf.push(&chain_id, &model, 10, 0, forged),
+            Err(NetworkError::InvalidConsensusMessage)
+        );
+
+        // 2. Wrong chain_id MUST be rejected before entering buffer
+        let wrong_chain = sign_vote(&other_chain, &keys[0], 10, 1, 0x11);
+        assert_eq!(
+            buf.push(&chain_id, &model, 10, 0, wrong_chain),
+            Err(NetworkError::InvalidConsensusMessage)
+        );
+
+        // 3. Unauthorized non-validator MUST be rejected before entering buffer
+        let unauth = sign_vote(&chain_id, &outsider, 10, 1, 0x11);
+        assert_eq!(
+            buf.push(&chain_id, &model, 10, 0, unauth),
+            Err(NetworkError::UnauthorizedValidator)
+        );
+        assert!(buf.is_empty());
+
+        // 4. Valid future vote accepted; exact duplicate ignored idempotently
+        let v_r1_a = sign_vote(&chain_id, &keys[0], 10, 1, 0x11);
+        assert!(buf.push(&chain_id, &model, 10, 0, v_r1_a.clone()).is_ok());
+        assert!(buf.push(&chain_id, &model, 10, 0, v_r1_a.clone()).is_ok());
         assert_eq!(buf.len(), 1);
 
-        // Stale & too-far-ahead rejected
+        // 5. Stale & too-far-ahead rejected
         assert_eq!(
-            buf.push(10, 0, signed_future_vote(10, 0, 0x22)),
+            buf.push(
+                &chain_id,
+                &model,
+                10,
+                0,
+                sign_vote(&chain_id, &keys[1], 10, 0, 0x22)
+            ),
             Err(NetworkError::StaleMessage)
         );
         assert_eq!(
-            buf.push(10, 0, signed_future_vote(10, 9, 0x33)),
+            buf.push(
+                &chain_id,
+                &model,
+                10,
+                0,
+                sign_vote(&chain_id, &keys[1], 10, 9, 0x33)
+            ),
             Err(NetworkError::MessageTooFarAhead)
         );
 
+        // 6. Capacity cap enforced (max_total_messages = 2)
+        let v_r1_b = sign_vote(&chain_id, &keys[1], 10, 1, 0x11);
+        let v_r2_c = sign_vote(&chain_id, &keys[2], 10, 2, 0x11);
+        assert!(buf.push(&chain_id, &model, 10, 0, v_r1_b.clone()).is_ok());
+        assert_eq!(
+            buf.push(&chain_id, &model, 10, 0, v_r2_c),
+            Err(NetworkError::BufferFull)
+        );
+
+        // 7. Drain returns ready votes and clears slot
         let drained = buf.drain_ready(10, 1);
-        assert_eq!(drained, vec![v_r1]);
+        assert_eq!(drained, vec![v_r1_a, v_r1_b]);
+        assert!(buf.is_empty());
+
+        // 8. Prune drops stale future slots cleanly
+        assert!(buf
+            .push(
+                &chain_id,
+                &model,
+                10,
+                0,
+                sign_vote(&chain_id, &keys[0], 10, 2, 0x44)
+            )
+            .is_ok());
+        buf.prune_below(10, 3);
         assert!(buf.is_empty());
     }
 }

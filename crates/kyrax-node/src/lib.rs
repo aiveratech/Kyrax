@@ -5,10 +5,24 @@
 //! minimum BFT topology for local devnet simulations.
 
 use kyrax_consensus::CONSENSUS_MATURITY_STATUS;
+use kyrax_cryptography::KeyPair;
+use kyrax_storage::AtomicFileStorage;
 use kyrax_types::ChainId;
+use kyrax_validator::ValidatorNode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use thiserror::Error;
+
+pub const DEFAULT_NODE_STORE_FILE: &str = "node_state.stg";
+
+/// Explicit validator operating mode preventing accidental ephemeral production usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValidatorRunMode {
+    DevEphemeral,
+    PersistentDevnet,
+    ProductionValidator,
+}
 
 /// Non-secret node runtime configuration.
 /// Private keys must NEVER be stored in this config struct.
@@ -18,6 +32,8 @@ pub struct NodeConfig {
     pub chain_id: ChainId,
     pub p2p_bind: String,
     pub rpc_bind: String,
+    pub data_dir: Option<PathBuf>,
+    pub validator_mode: ValidatorRunMode,
     pub simulated_mode: bool,
 }
 
@@ -29,6 +45,8 @@ impl NodeConfig {
                 .map_err(|e| NodeError::InvalidConfig(e.to_string()))?,
             p2p_bind: "0.0.0.0:26656".to_string(),
             rpc_bind: "127.0.0.1:26657".to_string(),
+            data_dir: Some(PathBuf::from("./kyrax-devnet-data")),
+            validator_mode: ValidatorRunMode::DevEphemeral,
             simulated_mode: true,
         })
     }
@@ -36,6 +54,44 @@ impl NodeConfig {
     pub fn consensus_status(&self) -> &'static str {
         CONSENSUS_MATURITY_STATUS
     }
+}
+
+/// Bootstraps durable `AtomicFileStorage` and restores `SigningWatermark` into `ValidatorNode`.
+/// Refuses production validator mode while consensus remains unproven or when persistent key
+/// material and data directory are absent (fail-closed).
+pub fn bootstrap_node(
+    config: &NodeConfig,
+    persistent_key: Option<KeyPair>,
+) -> Result<(AtomicFileStorage, ValidatorNode), NodeError> {
+    if config.validator_mode == ValidatorRunMode::ProductionValidator || !config.simulated_mode {
+        if persistent_key.is_none() || config.data_dir.is_none() {
+            return Err(NodeError::MissingPersistentKeyManager);
+        }
+        return Err(NodeError::ConsensusNotProductionReady);
+    }
+
+    let data_dir = config.data_dir.as_ref().ok_or(NodeError::MissingDataDir)?;
+    let store_path = data_dir.join(DEFAULT_NODE_STORE_FILE);
+    let store =
+        AtomicFileStorage::open(&store_path).map_err(|e| NodeError::StorageError(e.to_string()))?;
+
+    let validator = match config.validator_mode {
+        ValidatorRunMode::PersistentDevnet => {
+            let kp = persistent_key.ok_or(NodeError::MissingPersistentKeyManager)?;
+            ValidatorNode::from_keypair_and_store(config.chain_id.clone(), kp, &store)
+                .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?
+        }
+        ValidatorRunMode::DevEphemeral => {
+            let kp = persistent_key.unwrap_or_else(KeyPair::generate);
+            ValidatorNode::from_keypair_and_store(config.chain_id.clone(), kp, &store)
+                .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?
+        }
+        ValidatorRunMode::ProductionValidator => {
+            return Err(NodeError::ConsensusNotProductionReady);
+        }
+    };
+
+    Ok((store, validator))
 }
 
 /// Non-secret validator entry in a local devnet genesis file.
@@ -119,6 +175,18 @@ pub enum NodeError {
     InvalidConfig(String),
     #[error("invalid genesis configuration: {0}")]
     InvalidGenesis(String),
+    #[error("persistent data_dir must be configured")]
+    MissingDataDir,
+    #[error("production or persistent validator mode requires an external persistent key manager")]
+    MissingPersistentKeyManager,
+    #[error(
+        "refusing production validator mode: consensus is RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE"
+    )]
+    ConsensusNotProductionReady,
+    #[error("storage initialization or corruption error: {0}")]
+    StorageError(String),
+    #[error("validator initialization or watermark recovery failed: {0}")]
+    ValidatorInitError(String),
 }
 
 #[cfg(test)]

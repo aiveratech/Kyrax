@@ -125,6 +125,14 @@ impl KeyPair {
         }
     }
 
+    /// Reconstructs an Ed25519 keypair from a 32-byte seed (for deterministic tests or
+    /// externally managed secret stores; never hardcode or log raw seed bytes).
+    pub fn from_seed_bytes(seed: [u8; 32]) -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&seed),
+        }
+    }
+
     pub fn public_key(&self) -> PublicKey {
         PublicKey(self.signing_key.verifying_key().to_bytes())
     }
@@ -190,12 +198,21 @@ mod tests {
         let decoded: DigitalSignature = bincode::deserialize(&encoded).unwrap();
         assert_eq!(sig.0, decoded.0);
 
-        // Wrong-length payload (too short) MUST fail cleanly
-        let short_payload = bincode::serialize(&vec![0u8; 32]).unwrap();
-        assert!(bincode::deserialize::<DigitalSignature>(&short_payload).is_err());
+        // Empty and truncated raw bincode inputs MUST fail cleanly
+        assert!(bincode::deserialize::<DigitalSignature>(&[]).is_err());
+        assert!(bincode::deserialize::<DigitalSignature>(&encoded[..10]).is_err());
 
-        // Oversized payload MUST fail cleanly
-        let long_payload = bincode::serialize(&vec![0u8; SIGNATURE_LEN + 1]).unwrap();
-        assert!(bincode::deserialize::<DigitalSignature>(&long_payload).is_err());
+        // Wrong-length byte payloads (0, 32, 63, 65 bytes) MUST fail cleanly
+        for bad_len in [0usize, 32, SIGNATURE_LEN - 1, SIGNATURE_LEN + 1] {
+            let payload = bincode::serialize(&vec![0xaa_u8; bad_len]).unwrap();
+            assert!(
+                bincode::deserialize::<DigitalSignature>(&payload).is_err(),
+                "expected deserialization error for len={bad_len}"
+            );
+        }
+
+        // Large oversized payload (128 KiB) MUST fail cleanly
+        let huge_payload = bincode::serialize(&vec![0xbb_u8; 128 * 1024]).unwrap();
+        assert!(bincode::deserialize::<DigitalSignature>(&huge_payload).is_err());
     }
 }

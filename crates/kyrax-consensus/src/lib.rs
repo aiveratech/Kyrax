@@ -574,7 +574,14 @@ impl HeightConsensusState {
     }
 
     /// Advances monotonically to `new_round`, verifying any justifying `Prepare` QC and
-    /// carrying the active lock safely into the new round.
+    /// enforcing explicit cross-round lock rules:
+    /// - `qc.round < locked_round`: rejected with `StaleQuorumCertificate` (never downgrades lock).
+    /// - `qc.round == locked_round && qc.block_hash != locked_hash`: rejected with
+    ///   `SafetyInvariantViolation` (conflicting quorum at same round).
+    /// - `qc.round > locked_round`: replaces the lock ONLY when `qc` is a cryptographically
+    ///   verified `Prepare` QC for `self.height` with `qc.round < new_round` and strict `> 2/3`
+    ///   voting power (safe under the `< 1/3` Byzantine fault assumption).
+    /// - `justification_qc == None`: preserves the existing lock unchanged.
     pub fn advance_round(
         &mut self,
         new_round: Round,
@@ -594,11 +601,11 @@ impl HeightConsensusState {
                 return Err(ConsensusError::InvalidQuorumCertificate);
             }
             match self.locked_round {
+                Some(r) if qc.round < r => {
+                    return Err(ConsensusError::StaleQuorumCertificate);
+                }
                 Some(r) if qc.round == r && self.locked_hash != Some(qc.block_hash) => {
                     return Err(ConsensusError::SafetyInvariantViolation);
-                }
-                Some(r) if qc.round < r => {
-                    // Older lock must never overwrite a newer lock
                 }
                 _ => {
                     self.locked_hash = Some(qc.block_hash);
@@ -662,6 +669,8 @@ pub enum ConsensusError {
     DuplicateVoteInCertificate,
     #[error("quorum certificate lacks strict >2/3 voting power")]
     InsufficientQuorumPower,
+    #[error("quorum certificate round is older than active locked round")]
+    StaleQuorumCertificate,
     #[error("cannot advance to a round less than or equal to the current round")]
     InvalidRoundTransition,
     #[error("height is already finalized and cannot advance rounds")]
@@ -1203,5 +1212,95 @@ mod tests {
             }
         }
         assert_eq!(hstate.finalized_hash, Some(block_a));
+    }
+
+    #[test]
+    fn advance_round_enforces_stale_forged_conflicting_and_higher_qc_rules() {
+        let chain_id = test_chain_id();
+        let (model, keys) = sample_validators_and_keys(4);
+        let block_a = Hash256::from_bytes([0xaa; 32]);
+        let block_b = Hash256::from_bytes([0xbb; 32]);
+
+        let make_qc = |round: Round, hash: Hash256| QuorumCertificate {
+            chain_id: chain_id.clone(),
+            height: 400,
+            round,
+            phase: VotePhase::Prepare,
+            block_hash: hash,
+            votes: keys[0..3]
+                .iter()
+                .map(|kp| signed_vote(&chain_id, 400, round, VotePhase::Prepare, hash, kp))
+                .collect(),
+        };
+
+        let mut hstate = HeightConsensusState::new(chain_id.clone(), 400);
+        // Lock on round 2 for block_a
+        let qc_r2_a = make_qc(2, block_a);
+        hstate.advance_round(3, Some(qc_r2_a), &model).unwrap();
+        assert_eq!(hstate.locked_hash, Some(block_a));
+        assert_eq!(hstate.locked_round, Some(2));
+
+        // 1. Stale QC (round 1 < locked_round 2) MUST be rejected
+        let stale_qc = make_qc(1, block_b);
+        assert_eq!(
+            hstate.advance_round(4, Some(stale_qc), &model).unwrap_err(),
+            ConsensusError::StaleQuorumCertificate
+        );
+        assert_eq!(hstate.locked_hash, Some(block_a));
+
+        // 2. Conflicting QC at SAME locked round (round 2, block_b != block_a) MUST fail
+        let conflict_same_round = make_qc(2, block_b);
+        assert_eq!(
+            hstate
+                .advance_round(4, Some(conflict_same_round), &model)
+                .unwrap_err(),
+            ConsensusError::SafetyInvariantViolation
+        );
+
+        // 3. Forged QC signature MUST fail without advancing round
+        let mut forged = make_qc(3, block_b);
+        forged.votes[0].vote.block_hash = block_a;
+        assert_eq!(
+            hstate.advance_round(4, Some(forged), &model).unwrap_err(),
+            ConsensusError::InvalidSignature
+        );
+        assert_eq!(hstate.current_round, 3);
+
+        // 4. QC from future round (>= new_round) MUST fail
+        let future_qc = make_qc(4, block_b);
+        assert_eq!(
+            hstate
+                .advance_round(4, Some(future_qc), &model)
+                .unwrap_err(),
+            ConsensusError::InvalidQuorumCertificate
+        );
+
+        // 5. Wrong phase QC (PreCommit instead of Prepare) MUST fail
+        let wrong_phase_qc = QuorumCertificate {
+            chain_id: chain_id.clone(),
+            height: 400,
+            round: 3,
+            phase: VotePhase::PreCommit,
+            block_hash: block_a,
+            votes: keys[0..3]
+                .iter()
+                .map(|kp| signed_vote(&chain_id, 400, 3, VotePhase::PreCommit, block_a, kp))
+                .collect(),
+        };
+        assert_eq!(
+            hstate
+                .advance_round(4, Some(wrong_phase_qc), &model)
+                .unwrap_err(),
+            ConsensusError::InvalidQuorumCertificate
+        );
+
+        // 6. Strictly higher-round valid Prepare QC (round 3 > locked_round 2) may replace lock
+        let higher_qc_r3_b = make_qc(3, block_b);
+        hstate
+            .advance_round(4, Some(higher_qc_r3_b), &model)
+            .unwrap();
+        assert_eq!(hstate.current_round, 4);
+        assert_eq!(hstate.locked_round, Some(3));
+        assert_eq!(hstate.locked_hash, Some(block_b));
     }
 }
