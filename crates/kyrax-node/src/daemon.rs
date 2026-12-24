@@ -569,7 +569,7 @@ impl NodeRuntime {
                 );
             }
             Err(err) => {
-                warn!(node_id = %self.config.node_id, error = %err, "Write-before-sign vote aborted.");
+                self.halt_consensus(format!("write-before-sign storage failure: {err}"));
             }
         }
     }
@@ -768,7 +768,7 @@ impl NodeRuntime {
             commit_qc: commit_qc.clone(),
         };
         if let Err(err) = save_finalized_block(&mut self.store, &record) {
-            warn!(node_id = %self.config.node_id, error = %err, "Failed persisting finalized block.");
+            self.halt_consensus(format!("persist finalized block: {err}"));
             return;
         }
         self.finalized_blocks.insert(height, record);
