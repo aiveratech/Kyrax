@@ -511,13 +511,13 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
         // so verify the transport behavior directly instead of coupling two metrics.
         let mut replay_received_pong = false;
         for _ in 0..16 {
-            match conn.recv_message(Some(Duration::from_millis(100))).await {
-                Ok(NetworkMessage::Pong(7777)) => {
+            match tokio::time::timeout(Duration::from_millis(100), conn.recv_message(None)).await {
+                Ok(Ok(NetworkMessage::Pong(7777))) => {
                     replay_received_pong = true;
                     break;
                 }
-                Ok(_) => {}
-                Err(_) => break,
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => break,
             }
         }
         assert!(
