@@ -1266,9 +1266,40 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
 
     let restored_hstate = ValidatorNode::load_height_state(&store)
         .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?;
+    let next_height = finalized_height
+        .checked_add(1)
+        .ok_or_else(|| NodeError::RuntimeError("finalized height overflow".into()))?;
     let hstate = match restored_hstate {
-        Some(hs) if hs.height == finalized_height + 1 && hs.finalized_hash.is_none() => hs,
-        _ => HeightConsensusState::new(cfg.chain_id.clone(), finalized_height + 1),
+        Some(hs) => {
+            // A persisted safety snapshot is authoritative: never silently discard it.
+            if hs.chain_id != cfg.chain_id
+                || hs.round_state.chain_id != cfg.chain_id
+                || hs.height != next_height
+                || hs.round_state.height != next_height
+                || hs.round_state.round != hs.current_round
+                || hs.finalized_hash.is_some()
+            {
+                return Err(NodeError::ValidatorInitError(format!(
+                    "persisted consensus height state is inconsistent (expected chain '{}' and height {}, round-state height/round must match, finalized_hash must be empty)",
+                    cfg.chain_id.as_str(),
+                    next_height
+                )));
+            }
+            hs
+        }
+        None => {
+            // A signing watermark without its corresponding height snapshot is not
+            // sufficient to reconstruct a validator's lock/QC state.
+            let watermark = validator.watermark();
+            if watermark.last_height >= next_height && watermark.last_phase.is_some() {
+                return Err(NodeError::ValidatorInitError(format!(
+                    "missing consensus height state for height {} but signing watermark records activity at height {}",
+                    next_height,
+                    watermark.last_height
+                )));
+            }
+            HeightConsensusState::new(cfg.chain_id.clone(), next_height)
+        }
     };
 
     let mut transport_cfg = TransportConfig::devnet_default(cfg.chain_id.clone());
