@@ -506,7 +506,24 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
         conn.send_message(&NetworkMessage::Ping(7777))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // A replayed frame is rejected by the transport replay cache. It may close
+        // the connection without incrementing the consensus stale-message counter,
+        // so verify the transport behavior directly instead of coupling two metrics.
+        let mut replay_received_pong = false;
+        for _ in 0..16 {
+            match conn.recv_message(Some(Duration::from_millis(100))).await {
+                Ok(NetworkMessage::Pong(7777)) => {
+                    replay_received_pong = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !replay_received_pong,
+            "val-1 must not answer a replayed Ping(7777)"
+        );
     });
 
     // (c) Malformed non-Noise / oversized raw TCP bytes must be rejected by listener without crashing
@@ -535,8 +552,8 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
         after_attack_st.rejected_invalid_messages
     );
     assert!(
-        after_attack_st.rejected_stale_messages >= baseline_st.rejected_stale_messages + 2,
-        "val-1 must record rejected stale height-1 vote AND replayed frame (before={}, after={})",
+        after_attack_st.rejected_stale_messages > baseline_st.rejected_stale_messages,
+        "val-1 must record the rejected stale height-1 vote (before={}, after={})",
         baseline_st.rejected_stale_messages,
         after_attack_st.rejected_stale_messages
     );
