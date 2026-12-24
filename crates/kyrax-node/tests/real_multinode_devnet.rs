@@ -483,8 +483,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
     let mut part_h_b = Vec::new();
     for s in &specs {
         let status: NodeRpcStatus = http_get_json(&s.rpc_bind, "/status").unwrap();
-        let blocks: Vec<RpcBlockSummary> =
-            http_get_json(&s.rpc_bind, "/api/v1/blocks").unwrap();
+        let blocks: Vec<RpcBlockSummary> = http_get_json(&s.rpc_bind, "/api/v1/blocks").unwrap();
         for block in blocks {
             pre_partition_certificates.insert((block.height, block.block_hash));
         }
@@ -497,10 +496,9 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
 
     std::thread::sleep(Duration::from_millis(1600));
 
-    for (side, side_specs, baseline_heights) in [
-        ("A", &specs[..2], &part_h_a),
-        ("B", &specs[2..], &part_h_b),
-    ] {
+    for (side, side_specs, baseline_heights) in
+        [("A", &specs[..2], &part_h_a), ("B", &specs[2..], &part_h_b)]
+    {
         for (i, s) in side_specs.iter().enumerate() {
             let status: NodeRpcStatus = http_get_json(&s.rpc_bind, "/status").unwrap();
             let blocks: Vec<RpcBlockSummary> =
