@@ -473,40 +473,54 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
         },
     );
 
-    let part_h_a: Vec<u64> = specs[..2]
-        .iter()
-        .map(|s| {
-            http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
-                .unwrap()
-                .finalized_height
-        })
-        .collect();
-    let part_h_b: Vec<u64> = specs[2..]
-        .iter()
-        .map(|s| {
-            http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
-                .unwrap()
-                .finalized_height
-        })
-        .collect();
-    std::thread::sleep(Duration::from_millis(1600));
-    for (i, s) in specs[..2].iter().enumerate() {
-        assert_eq!(
-            http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
-                .unwrap()
-                .finalized_height,
-            part_h_a[i],
-            "Side A must NOT finalize under 2v2 partition"
-        );
+    // Snapshot every certificate already known anywhere in the four-node network
+    // before evaluating the partition. A valid QC assembled before isolation may be
+    // delivered late and finalized after isolation; that is not a safety violation.
+    // What must never happen is creation/acceptance of a previously unseen QC by
+    // either two-validator partition (two of four validators are below the 2/3 quorum).
+    let mut pre_partition_certificates = BTreeSet::new();
+    let mut part_h_a = Vec::new();
+    let mut part_h_b = Vec::new();
+    for s in &specs {
+        let status: NodeRpcStatus = http_get_json(&s.rpc_bind, "/status").unwrap();
+        let blocks: Vec<RpcBlockSummary> =
+            http_get_json(&s.rpc_bind, "/api/v1/blocks").unwrap();
+        for block in blocks {
+            pre_partition_certificates.insert((block.height, block.block_hash));
+        }
+        if s.node_id == specs[0].node_id || s.node_id == specs[1].node_id {
+            part_h_a.push(status.finalized_height);
+        } else {
+            part_h_b.push(status.finalized_height);
+        }
     }
-    for (i, s) in specs[2..].iter().enumerate() {
-        assert_eq!(
-            http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
-                .unwrap()
-                .finalized_height,
-            part_h_b[i],
-            "Side B must NOT finalize under 2v2 partition"
-        );
+
+    std::thread::sleep(Duration::from_millis(1600));
+
+    for (side, side_specs, baseline_heights) in [
+        ("A", &specs[..2], &part_h_a),
+        ("B", &specs[2..], &part_h_b),
+    ] {
+        for (i, s) in side_specs.iter().enumerate() {
+            let status: NodeRpcStatus = http_get_json(&s.rpc_bind, "/status").unwrap();
+            let blocks: Vec<RpcBlockSummary> =
+                http_get_json(&s.rpc_bind, "/api/v1/blocks").unwrap();
+
+            assert!(
+                status.finalized_height >= baseline_heights[i],
+                "Side {side} finalized height must never move backwards"
+            );
+
+            for block in blocks.iter().filter(|b| b.height > baseline_heights[i]) {
+                assert!(
+                    pre_partition_certificates.contains(&(block.height, block.block_hash.clone())),
+                    "Side {side} finalized a block with a QC not observed before partition: height={}, hash={}",
+                    block.height,
+                    block.block_hash
+                );
+                block.commit_qc.verify(&chain_id, &quorum_model).unwrap();
+            }
+        }
     }
 
     // Heal partition: reconnect node-3 & node-4 to full cluster -> all 4 converge on identical next height
