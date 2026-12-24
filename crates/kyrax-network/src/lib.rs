@@ -10,11 +10,14 @@ pub mod transport;
 
 pub use transport::{
     decode_frame_header, derive_peer_id, dial_noise_tcp, generate_noise_static_keypair,
-    NoiseTcpConnection, NoiseTcpListener, ReplayCache, TransportConfig, NOISE_PATTERN,
-    PROTOCOL_VERSION,
+    NoiseTcpConnection, NoiseTcpListener, NoiseTcpReader, NoiseTcpWriter, ReplayCache,
+    TransportConfig, NOISE_PATTERN, PROTOCOL_VERSION,
 };
 
-use kyrax_consensus::{QuorumCertificate, QuorumModel, SignedConsensusVote};
+use kyrax_consensus::{
+    QuorumCertificate, QuorumModel, SignedConsensusVote, SignedNewView, SignedProposal,
+    SignedViewChange,
+};
 use kyrax_types::{BlockHeight, ChainId, Hash256, Round};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -32,16 +35,29 @@ pub enum NetworkMessage {
         chain_id: ChainId,
         best_height: BlockHeight,
     },
+    PeerAnnounce {
+        listen_addr: String,
+        peer_id: PeerId,
+    },
+    PeerList(Vec<String>),
     NewTransactionHash(Hash256),
     NewBlockHash {
         height: BlockHeight,
         block_hash: Hash256,
     },
+    BlockProposal(SignedProposal),
     ConsensusVote(SignedConsensusVote),
+    ViewChange(SignedViewChange),
+    NewView(SignedNewView),
     QuorumCertificate(QuorumCertificate),
     SyncRequest {
         from_height: BlockHeight,
         max_blocks: u16,
+    },
+    SyncResponse {
+        height: BlockHeight,
+        block_hash: Hash256,
+        commit_qc: QuorumCertificate,
     },
     Ping(u64),
     Pong(u64),
@@ -189,6 +205,13 @@ impl FutureMessageBuffer {
         if slot.iter().any(|existing| existing == &vote) {
             return Ok(());
         }
+        if slot.iter().any(|existing| {
+            existing.vote.voter == vote.vote.voter
+                && existing.vote.phase == vote.vote.phase
+                && existing.vote.block_hash != vote.vote.block_hash
+        }) {
+            return Err(NetworkError::EquivocationDetected);
+        }
         if slot.len() >= self.max_per_slot {
             return Err(NetworkError::BufferFull);
         }
@@ -269,6 +292,8 @@ pub enum NetworkError {
     Serialization(String),
     #[error("peer authentication failed")]
     PeerAuthFailed,
+    #[error("conflicting vote (equivocation) rejected before buffering")]
+    EquivocationDetected,
 }
 
 #[cfg(test)]
@@ -390,10 +415,15 @@ mod tests {
         );
         assert!(buf.is_empty());
 
-        // 4. Valid future vote accepted; exact duplicate ignored idempotently
+        // 4. Valid future vote accepted; exact duplicate ignored idempotently; conflicting vote rejected
         let v_r1_a = sign_vote(&chain_id, &keys[0], 10, 1, 0x11);
         assert!(buf.push(&chain_id, &model, 10, 0, v_r1_a.clone()).is_ok());
         assert!(buf.push(&chain_id, &model, 10, 0, v_r1_a.clone()).is_ok());
+        let v_r1_conflict = sign_vote(&chain_id, &keys[0], 10, 1, 0x44);
+        assert_eq!(
+            buf.push(&chain_id, &model, 10, 0, v_r1_conflict),
+            Err(NetworkError::EquivocationDetected)
+        );
         assert_eq!(buf.len(), 1);
 
         // 5. Stale & too-far-ahead rejected

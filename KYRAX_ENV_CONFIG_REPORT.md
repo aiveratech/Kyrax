@@ -143,20 +143,55 @@
 
 ## 3. Hazırlanan 4-Node `.env.example` Yapılandırma Dosyaları
 
-Aynı yerel makinede port, veri dizini ve anahtar dosyası çakışması olmadan 4 bağımsız düğümü temsil etmek üzere dört ayrı örnek yapılandırma dosyası oluşturulmuştur (hiçbiri otomatik uygulanmamıştır):
+Aynı yerel makinede port, veri dizini ve anahtar dosyası çakışması olmadan 4 bağımsız düğümü temsil etmek üzere dört ayrı örnek yapılandırma dosyası oluşturulmuş ve `docker-compose.yaml` / `crates/kyrax-node/src/main.rs` ile hizalanmıştır (hiçbiri otomatik uygulanmamıştır):
 
-| Düğüm | Dosya | `KYRAX_NODE_ID` | `KYRAX_DATA_DIR` | `KYRAX_KEY_FILE` | `KYRAX_P2P_BIND` / `RPC` / `METRICS` | `KYRAX_BOOTSTRAP_PEERS` |
-|---|---|---|---|---|---|---|
-| **Node 1** | `devnet/.env.node1.example` | `val-1` | `./kyrax-devnet-data/val-1` | `./kyrax-devnet-data/val-1/validator.key` | `26656` / `26657` / `9101` | `""` |
-| **Node 2** | `devnet/.env.node2.example` | `val-2` | `./kyrax-devnet-data/val-2` | `./kyrax-devnet-data/val-2/validator.key` | `26666` / `26667` / `9102` | `127.0.0.1:26656` |
-| **Node 3** | `devnet/.env.node3.example` | `val-3` | `./kyrax-devnet-data/val-3` | `./kyrax-devnet-data/val-3/validator.key` | `26676` / `26677` / `9103` | `127.0.0.1:26656,127.0.0.1:26666` |
-| **Node 4** | `devnet/.env.node4.example` | `val-4` | `./kyrax-devnet-data/val-4` | `./kyrax-devnet-data/val-4/validator.key` | `26686` / `26687` / `9104` | `127.0.0.1:26656,127.0.0.1:26666,127.0.0.1:26676` |
+| Düğüm | Dosya | `KYRAX_NODE_ID` | `KYRAX_DATA_DIR` | `KYRAX_KEY_FILE` | `KYRAX_P2P_BIND` / `RPC` / `METRICS` | `KYRAX_SERVE_METRICS` | `KYRAX_BOOTSTRAP_PEERS` |
+|---|---|---|---|---|---|---|---|
+| **Node 1** | `devnet/.env.node1.example` | `val-1` | `./kyrax-devnet-data/val-1` | `./kyrax-devnet-data/val-1/validator.key` | `127.0.0.1:26656` / `26657` / `9101` | `"1"` | `""` |
+| **Node 2** | `devnet/.env.node2.example` | `val-2` | `./kyrax-devnet-data/val-2` | `./kyrax-devnet-data/val-2/validator.key` | `127.0.0.1:26666` / `26667` / `9102` | `"1"` | `127.0.0.1:26656` |
+| **Node 3** | `devnet/.env.node3.example` | `val-3` | `./kyrax-devnet-data/val-3` | `./kyrax-devnet-data/val-3/validator.key` | `127.0.0.1:26676` / `26677` / `9103` | `"1"` | `127.0.0.1:26656,127.0.0.1:26666` |
+| **Node 4** | `devnet/.env.node4.example` | `val-4` | `./kyrax-devnet-data/val-4` | `./kyrax-devnet-data/val-4/validator.key` | `127.0.0.1:26686` / `26687` / `9104` | `"1"` | `127.0.0.1:26656,127.0.0.1:26666,127.0.0.1:26676` |
 
 *(Ortak değerler: `KYRAX_NETWORK="local-devnet"`, `KYRAX_VALIDATOR_MODE="persistent-devnet"`, `KYRAX_CHAIN_ID="kyrax-local-devnet-0"`, `KYRAX_LOG_LEVEL="info"`.)*
 
 ---
 
-## 4. Güvenlik Notları
+## 4. Dört Dosya Denetim Bulguları ve Docker Compose Karşılaştırması
+
+### 4.1. Tespit Edilen ve Düzeltilen Eksiklik / Tutarsızlıklar
+1. **Eksik `KYRAX_SERVE_METRICS="1"` Ayarı Düzeltildi:**  
+   `crates/kyrax-node/src/main.rs:133` yalnızca `KYRAX_SERVE_METRICS == "1"` olduğunda Prometheus HTTP dinleyicisini başlatmaktadır ve `docker-compose.yaml` tüm doğrulayıcılarda `KYRAX_SERVE_METRICS=1` tanımlamaktadır. İlk taslakta `KYRAX_METRICS_BIND` tanımlanmasına rağmen `KYRAX_SERVE_METRICS` eksikti; dört `.env.node{1..4}.example` dosyasına da `KYRAX_SERVE_METRICS="1"` eklenerek `docker-compose.yaml` ve `main.rs` ile tam hizalama sağlandı.
+2. **Dil Tutarsızlığı Yorumu Düzeltildi:**  
+   Dört dosyadaki `# Dosya yolu only; ...` yorum satırı `# Yalnızca dosya yolu; ...` biçiminde düzeltildi.
+3. **`KYRAX_VALIDATOR` → `KYRAX_VALIDATOR_MODE` Doğrulaması:**  
+   Dört dosyanın tamamında kaynak kodda (`main.rs:77`) fiilen okunan `KYRAX_VALIDATOR_MODE="persistent-devnet"` değişkeninin kullanıldığı teyit edildi.
+
+### 4.2. Çakışma, Bootstrap Peer ve Anahtar Bağımsızlığı Kontrolleri
+- **Port Çakışması Yok:** P2P (`26656`, `26666`, `26676`, `26686`), RPC (`26657`, `26667`, `26677`, `26687`), Metrics (`9101`–`9104`) ve Web Portal (`3000`) portlarının tamamı benzersizdir.
+- **Dosya Yolu Çakışması Yok:** Her node ayrı veri dizinine (`./kyrax-devnet-data/val-1..4`) ve ayrı anahtar dosyası yoluna (`./kyrax-devnet-data/val-1..4/validator.key`) sahiptir; `node_state.stg` (`SigningWatermark`) ve `validator.key` dosyaları birbirinden tamamen izoledir.
+- **Bootstrap Peer Doğruluğu:** Node 1 boş (`""`) bırakılarak kendi kendine bağlanmaz; Node 2 (`26656`), Node 3 (`26656,26666`) ve Node 4 (`26656,26666,26676`) yalnızca kendilerinden önceki düğümlerin gerçek `KYRAX_P2P_BIND` adreslerine bağlanır.
+- **Gizli Değer Kontrolü:** Dosyaların hiçbirinde gerçek özel anahtar, seed cümlesi veya kişisel token bulunmamaktadır; yalnızca dosya sistemi yolu (`KYRAX_KEY_FILE`) belirtilir.
+
+### 4.3. `docker-compose.yaml` ile Değişken Bazında Karşılaştırma
+
+| Değişken | `docker-compose.yaml` (`kyrax-validator-1..4`) | `devnet/.env.node1..4.example` (Yerel Host) | Uyum Durumu |
+|---|---|---|---|
+| `KYRAX_NODE_ID` | `val-1` .. `val-4` | `val-1` .. `val-4` | Birebir uyumlu |
+| `KYRAX_NETWORK` | `local-devnet` | `local-devnet` | Birebir uyumlu |
+| `KYRAX_CHAIN_ID` | `kyrax-local-devnet-0` | `kyrax-local-devnet-0` | Birebir uyumlu |
+| `KYRAX_VALIDATOR_MODE` | `persistent-devnet` | `persistent-devnet` | Birebir uyumlu |
+| `KYRAX_DATA_DIR` | `/data` *(ayrı hacimler: `val-1-data..val-4-data`)* | `./kyrax-devnet-data/val-1..4` | Ortama göre eşdeğer ve izole |
+| `KYRAX_KEY_FILE` | `/data/validator.key` *(ayrı hacimlerde)* | `./kyrax-devnet-data/val-1..4/validator.key` | Ortama göre eşdeğer ve izole |
+| `KYRAX_P2P_BIND` | İç `0.0.0.0:26656` / Host `26656,26666,26676,26686` | `127.0.0.1:26656,26666,26676,26686` | Host portları birebir uyumlu |
+| `KYRAX_RPC_BIND` | İç `0.0.0.0:26657` / Host `26657,26667,26677,26687` | `127.0.0.1:26657,26667,26677,26687` | Host portları birebir uyumlu |
+| `KYRAX_METRICS_BIND` | İç `0.0.0.0:9100` / Host `9101..9104` | `127.0.0.1:9101..9104` | Host portları birebir uyumlu |
+| `KYRAX_SERVE_METRICS` | `1` | `1` *(denetimde eklendi)* | Birebir uyumlu |
+| `KYRAX_LOG_LEVEL` | `info` | `info` | Birebir uyumlu |
+| `KYRAX_BOOTSTRAP_PEERS` | `kyrax-validator-1..3:26656` *(Docker DNS)* | `127.0.0.1:26656..26676` *(loopback)* | Ağ katmanına göre eşdeğer |
+
+---
+
+## 5. Güvenlik Notları
 - Bu dosyaların hiçbiri otomatik yüklenmez veya uygulanmaz.
 - Üretim (`production` / `mainnet`) ve halka açık ağ profilleri (`mainnet`, `live`, `public-testnet`) `crates/kyrax-node/src/lib.rs` içinde fail-closed biçimde engellenmiştir (`RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE`).
 - `.env.node*.example` dosyalarına hiçbir zaman gerçek özel anahtar, seed cümlesi veya erişim token'ı yazılmamalıdır.

@@ -26,8 +26,10 @@ use snow::params::NoiseParams;
 use snow::{Builder, TransportState};
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -155,8 +157,8 @@ fn current_unix_sec() -> u64 {
         .unwrap_or(0)
 }
 
-async fn write_raw_frame(
-    stream: &mut TcpStream,
+async fn write_raw_frame<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     data: &[u8],
     max_len: usize,
     io_timeout: Duration,
@@ -185,8 +187,8 @@ async fn write_raw_frame(
         .map_err(|e| NetworkError::Io(e.to_string()))
 }
 
-async fn read_raw_frame(
-    stream: &mut TcpStream,
+async fn read_raw_frame<R: AsyncRead + Unpin>(
+    stream: &mut R,
     max_len: usize,
     io_timeout: Duration,
 ) -> Result<Vec<u8>, NetworkError> {
@@ -256,6 +258,145 @@ pub struct NoiseTcpConnection {
     replay_cache: ReplayCache,
 }
 
+/// Concurrent reader half of a split `NoiseTcpConnection`.
+pub struct NoiseTcpReader {
+    stream: OwnedReadHalf,
+    noise: Arc<Mutex<TransportState>>,
+    peer_id: PeerId,
+    peer_addr: SocketAddr,
+    remote_best_height: BlockHeight,
+    config: TransportConfig,
+    replay_cache: ReplayCache,
+}
+
+/// Concurrent writer half of a split `NoiseTcpConnection`.
+pub struct NoiseTcpWriter {
+    stream: OwnedWriteHalf,
+    noise: Arc<Mutex<TransportState>>,
+    peer_id: PeerId,
+    peer_addr: SocketAddr,
+    config: TransportConfig,
+}
+
+impl NoiseTcpReader {
+    pub fn peer_id(&self) -> &PeerId {
+        &self.peer_id
+    }
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    pub fn remote_best_height(&self) -> BlockHeight {
+        self.remote_best_height
+    }
+
+    /// Receives, decrypts, rate-limits, replay-checks, and deserializes one `NetworkMessage`.
+    pub async fn recv_message(
+        &mut self,
+        rate_limiter: Option<&Mutex<PeerRateLimiter>>,
+    ) -> Result<NetworkMessage, NetworkError> {
+        let len_bytes = self.recv_encrypted_chunk().await?;
+        let header: [u8; 4] = len_bytes
+            .try_into()
+            .map_err(|_| NetworkError::Serialization("invalid encrypted length header".into()))?;
+        let total_len = decode_frame_header(header, self.config.rate_limit.max_payload_bytes)?;
+
+        let mut plaintext = Vec::with_capacity(total_len);
+        while plaintext.len() < total_len {
+            let chunk = self.recv_encrypted_chunk().await?;
+            if chunk.is_empty() || plaintext.len() + chunk.len() > total_len {
+                return Err(NetworkError::Serialization(
+                    "malformed chunked payload length".into(),
+                ));
+            }
+            plaintext.extend_from_slice(&chunk);
+        }
+
+        if let Some(limiter) = rate_limiter {
+            let mut guard = limiter
+                .lock()
+                .map_err(|_| NetworkError::Io("rate limiter lock poisoned".into()))?;
+            guard.check_message(&self.peer_id, current_unix_sec())?;
+        }
+        self.replay_cache.check_and_record(&plaintext)?;
+        deserialize_message(&plaintext, self.config.rate_limit.max_payload_bytes)
+    }
+
+    async fn recv_encrypted_chunk(&mut self) -> Result<Vec<u8>, NetworkError> {
+        let cipher = read_raw_frame(
+            &mut self.stream,
+            NOISE_MAX_WIRE_FRAME,
+            self.config.io_timeout,
+        )
+        .await?;
+        let mut plain = vec![0u8; cipher.len()];
+        let read_len = {
+            let mut guard = self
+                .noise
+                .lock()
+                .map_err(|_| NetworkError::Noise("noise state lock poisoned".into()))?;
+            guard
+                .read_message(&cipher, &mut plain)
+                .map_err(|e| NetworkError::Noise(e.to_string()))?
+        };
+        plain.truncate(read_len);
+        Ok(plain)
+    }
+}
+
+impl NoiseTcpWriter {
+    pub fn peer_id(&self) -> &PeerId {
+        &self.peer_id
+    }
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    pub async fn send_message(&mut self, msg: &NetworkMessage) -> Result<(), NetworkError> {
+        let plaintext = serialize_message(msg, self.config.rate_limit.max_payload_bytes)?;
+        let total_len =
+            u32::try_from(plaintext.len()).map_err(|_| NetworkError::PayloadTooLarge {
+                max_bytes: self.config.rate_limit.max_payload_bytes,
+                actual_bytes: plaintext.len(),
+            })?;
+
+        self.send_encrypted_chunk(&total_len.to_be_bytes()).await?;
+        for chunk in plaintext.chunks(NOISE_MAX_CHUNK_BYTES) {
+            self.send_encrypted_chunk(chunk).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_encrypted_chunk(&mut self, chunk: &[u8]) -> Result<(), NetworkError> {
+        if chunk.len() > NOISE_MAX_CHUNK_BYTES {
+            return Err(NetworkError::PayloadTooLarge {
+                max_bytes: NOISE_MAX_CHUNK_BYTES,
+                actual_bytes: chunk.len(),
+            });
+        }
+        let (cipher, written) = {
+            let mut cipher = vec![0u8; chunk.len() + 64];
+            let mut guard = self
+                .noise
+                .lock()
+                .map_err(|_| NetworkError::Noise("noise state lock poisoned".into()))?;
+            let written = guard
+                .write_message(chunk, &mut cipher)
+                .map_err(|e| NetworkError::Noise(e.to_string()))?;
+            (cipher, written)
+        };
+        write_raw_frame(
+            &mut self.stream,
+            &cipher[..written],
+            NOISE_MAX_WIRE_FRAME,
+            self.config.io_timeout,
+        )
+        .await
+    }
+}
+
 impl NoiseTcpConnection {
     pub fn peer_id(&self) -> &PeerId {
         &self.peer_id
@@ -267,6 +408,29 @@ impl NoiseTcpConnection {
 
     pub fn remote_best_height(&self) -> BlockHeight {
         self.remote_best_height
+    }
+
+    /// Splits this connection into concurrent reader and writer halves for full-duplex P2P tasks.
+    pub fn into_split(self) -> (NoiseTcpReader, NoiseTcpWriter) {
+        let (read_half, write_half) = self.stream.into_split();
+        let noise = Arc::new(Mutex::new(self.noise));
+        let reader = NoiseTcpReader {
+            stream: read_half,
+            noise: Arc::clone(&noise),
+            peer_id: self.peer_id.clone(),
+            peer_addr: self.peer_addr,
+            remote_best_height: self.remote_best_height,
+            config: self.config.clone(),
+            replay_cache: self.replay_cache,
+        };
+        let writer = NoiseTcpWriter {
+            stream: write_half,
+            noise,
+            peer_id: self.peer_id,
+            peer_addr: self.peer_addr,
+            config: self.config,
+        };
+        (reader, writer)
     }
 
     /// Encrypts and transmits a `NetworkMessage` using length-prefixed Noise chunks.

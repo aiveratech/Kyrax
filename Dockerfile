@@ -20,18 +20,23 @@ FROM debian:bookworm-slim AS node-runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
+    jq \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 -s /usr/sbin/nologin kyrax \
-    && mkdir -p /data \
-    && chown -R kyrax:kyrax /data \
+    && mkdir -p /data /shared \
+    && chown -R kyrax:kyrax /data /shared \
     && chmod 700 /data
 
 WORKDIR /app
 COPY --from=rust-builder /workspace/target/release/kyrax-node /usr/local/bin/kyrax-node
+COPY docker/devnet-entrypoint.sh /usr/local/bin/devnet-entrypoint.sh
+RUN chmod +x /usr/local/bin/devnet-entrypoint.sh
 
 VOLUME ["/data"]
 USER kyrax
 
 EXPOSE 26656 26657 9100
 
-ENTRYPOINT ["/usr/local/bin/kyrax-node"]
+ENTRYPOINT ["/usr/local/bin/devnet-entrypoint.sh"]
+

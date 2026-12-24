@@ -13,6 +13,12 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Starting kyrax-val-1..4 and kyrax-developer-portal..."
-docker compose --profile devnet up --build -d
-docker compose ps
+if ! docker info >/dev/null 2>&1; then
+  echo "ERROR: Docker daemon is not running or inaccessible."
+  exit 1
+fi
+
+echo "Starting validator-1..4 and kyrax-developer-portal..."
+docker compose --profile devnet up --build -d validator-1 validator-2 validator-3 validator-4 kyrax-portal
+docker compose --profile devnet ps
+

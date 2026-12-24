@@ -26,7 +26,8 @@ pub mod sim;
 pub mod view_change;
 
 pub use view_change::{
-    NewViewMessage, RoundTimeoutDriver, SignedNewView, SignedViewChange, ViewChangeMessage,
+    select_highest_qc, BlockProposal, NewViewMessage, RoundTimeoutDriver, SignedNewView,
+    SignedProposal, SignedViewChange, ViewChangeMessage,
 };
 
 /// Explicit phase flag guarding accidental production usage.
@@ -1311,5 +1312,63 @@ mod tests {
         assert_eq!(hstate.current_round, 4);
         assert_eq!(hstate.locked_round, Some(3));
         assert_eq!(hstate.locked_hash, Some(block_b));
+    }
+
+    #[test]
+    fn domain_separation_isolates_all_consensus_message_digests() {
+        let chain_id = test_chain_id();
+        let kp = KeyPair::generate();
+        let addr = kp.public_key().derive_address();
+        let hash = Hash256::from_bytes([0x42; 32]);
+
+        let vote_digest = ConsensusVote {
+            chain_id: chain_id.clone(),
+            height: 7,
+            round: 1,
+            phase: VotePhase::Prepare,
+            block_hash: hash,
+            voter: addr,
+        }
+        .signing_digest()
+        .unwrap();
+
+        let prop_digest = BlockProposal {
+            chain_id: chain_id.clone(),
+            height: 7,
+            round: 1,
+            block_hash: hash,
+            proposer: addr,
+            justification_qc: None,
+        }
+        .signing_digest()
+        .unwrap();
+
+        let vc_digest = ViewChangeMessage {
+            chain_id: chain_id.clone(),
+            height: 7,
+            new_round: 1,
+            highest_qc: None,
+            sender: addr,
+        }
+        .signing_digest()
+        .unwrap();
+
+        let nv_digest = NewViewMessage {
+            chain_id,
+            height: 7,
+            new_round: 1,
+            proposer: addr,
+            selected_qc: None,
+            view_changes: Vec::new(),
+        }
+        .signing_digest()
+        .unwrap();
+
+        let digests = BTreeSet::from([vote_digest, prop_digest, vc_digest, nv_digest]);
+        assert_eq!(
+            digests.len(),
+            4,
+            "every consensus envelope type must produce a distinct domain-separated digest"
+        );
     }
 }

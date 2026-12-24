@@ -1,10 +1,9 @@
 use kyrax_node::{
-    bootstrap_node, NodeConfig, NodeMetrics, ValidatorRunMode, DEFAULT_VALIDATOR_KEY_FILE,
+    daemon::{init_node_identity, run_node_daemon},
+    NodeConfig, ValidatorRunMode, DEFAULT_VALIDATOR_KEY_FILE,
 };
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
-use tracing::{error, info, Level};
+use tracing::{error, Level};
 
 fn parse_tracing_level(level: &str) -> Level {
     match level {
@@ -16,25 +15,9 @@ fn parse_tracing_level(level: &str) -> Level {
     }
 }
 
-fn serve_metrics_http(bind: &str, payload: &str) -> std::io::Result<()> {
-    let listener = TcpListener::bind(bind)?;
-    info!(metrics_bind = %bind, "Serving read-only Prometheus /metrics endpoint.");
-    for stream in listener.incoming().flatten() {
-        let mut s = stream;
-        let mut req_buf = [0u8; 512];
-        let _ = s.read(&mut req_buf);
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            payload.len(),
-            payload
-        );
-        let _ = s.write_all(resp.as_bytes());
-        let _ = s.flush();
-    }
-    Ok(())
-}
-
 fn main() {
+    let init_keys_only = std::env::args().any(|arg| arg == "--init-keys-only");
+
     let node_id = std::env::var("KYRAX_NODE_ID").unwrap_or_else(|_| "kyrax-dev-node-1".to_string());
     let mut config = NodeConfig::local_devnet_default(node_id)
         .expect("default local devnet configuration must be valid");
@@ -61,9 +44,11 @@ fn main() {
         std::process::exit(1);
     }
 
-    tracing_subscriber::fmt()
-        .with_max_level(parse_tracing_level(&config.log_level))
-        .init();
+    if !init_keys_only {
+        tracing_subscriber::fmt()
+            .with_max_level(parse_tracing_level(&config.log_level))
+            .init();
+    }
 
     if let Ok(dir) = std::env::var("KYRAX_DATA_DIR") {
         config.data_dir = Some(PathBuf::from(dir));
@@ -74,6 +59,39 @@ fn main() {
     if let Ok(metrics_bind) = std::env::var("KYRAX_METRICS_BIND") {
         config.metrics_bind = Some(metrics_bind);
     }
+    if let Ok(genesis_file) = std::env::var("KYRAX_GENESIS_FILE") {
+        if !genesis_file.trim().is_empty() {
+            config.genesis_file = Some(PathBuf::from(genesis_file));
+        }
+    }
+    if let Ok(max_h) = std::env::var("KYRAX_MAX_HEIGHT") {
+        match max_h.trim().parse::<u64>() {
+            Ok(v) if v > 0 => config.max_height = Some(v),
+            _ => {
+                eprintln!("Invalid KYRAX_MAX_HEIGHT='{max_h}'; expected positive integer");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Ok(interval) = std::env::var("KYRAX_BLOCK_INTERVAL_MS") {
+        match interval.trim().parse::<u64>() {
+            Ok(v) if v >= 10 => config.block_interval_ms = v,
+            _ => {
+                eprintln!("Invalid KYRAX_BLOCK_INTERVAL_MS='{interval}'; expected >= 10");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Ok(timeout) = std::env::var("KYRAX_ROUND_TIMEOUT_MS") {
+        match timeout.trim().parse::<u64>() {
+            Ok(v) if v >= 200 => config.round_timeout_ms = v,
+            _ => {
+                eprintln!("Invalid KYRAX_ROUND_TIMEOUT_MS='{timeout}'; expected >= 200");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if let Ok(mode) = std::env::var("KYRAX_VALIDATOR_MODE") {
         match mode.as_str() {
             "dev-ephemeral" => config.validator_mode = ValidatorRunMode::DevEphemeral,
@@ -90,52 +108,42 @@ fn main() {
                 config.simulated_mode = false;
             }
             other => {
-                error!(mode = %other, "Unknown KYRAX_VALIDATOR_MODE; refusing to start.");
+                eprintln!("Unknown KYRAX_VALIDATOR_MODE='{other}'; refusing to start.");
                 std::process::exit(1);
             }
         }
     }
 
-    let (_store, validator) = match bootstrap_node(&config, None) {
-        Ok(components) => components,
-        Err(err) => {
-            error!(
-                error = %err,
-                consensus_status = %config.consensus_status(),
-                "KYRAX node startup refused (fail-closed)."
-            );
-            std::process::exit(1);
-        }
-    };
-
-    let wm = validator.watermark();
-    let metrics = NodeMetrics::initial(wm.last_height, wm.last_round);
-    let prom_snapshot = metrics.render_prometheus();
-
-    info!(
-        node_id = %config.node_id,
-        network = %config.network,
-        chain_id = %config.chain_id.as_str(),
-        p2p_bind = %config.p2p_bind,
-        rpc_bind = %config.rpc_bind,
-        log_level = %config.log_level,
-        bootstrap_peer_count = config.bootstrap_peers.len(),
-        validator_address = %validator.address(),
-        validator_mode = ?config.validator_mode,
-        key_backend = ?validator.key_backend_kind(),
-        watermark_height = wm.last_height,
-        watermark_round = wm.last_round,
-        consensus_status = %config.consensus_status(),
-        is_live_network = metrics.is_live_network,
-        "KYRAX node initialized with AtomicFileStorage watermark recovery (no live WAN P2P or Mainnet economic value)."
-    );
-
-    if std::env::var("KYRAX_SERVE_METRICS").as_deref() == Ok("1") {
-        if let Some(bind) = &config.metrics_bind {
-            if let Err(err) = serve_metrics_http(bind, &prom_snapshot) {
-                error!(error = %err, metrics_bind = %bind, "Metrics HTTP server stopped.");
+    if init_keys_only {
+        match init_node_identity(&config) {
+            Ok(summary) => {
+                let json = serde_json::to_string(&summary)
+                    .expect("NodeIdentitySummary serialization must succeed");
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "KYRAX key initialization failed (fail-closed): {err} [status={}]",
+                    config.consensus_status()
+                );
                 std::process::exit(1);
             }
         }
+    }
+
+    let serve_metrics = std::env::var("KYRAX_SERVE_METRICS").as_deref() == Ok("1");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Tokio runtime initialization failed");
+
+    if let Err(err) = rt.block_on(run_node_daemon(config.clone(), serve_metrics)) {
+        error!(
+            error = %err,
+            consensus_status = %config.consensus_status(),
+            "KYRAX node daemon exited with error (fail-closed)."
+        );
+        std::process::exit(1);
     }
 }

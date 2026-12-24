@@ -16,9 +16,15 @@ pub use key_manager::{
     KeyBackendKind, KeyManager,
 };
 
-use kyrax_consensus::{ConsensusVote, SignedConsensusVote, VotePhase};
+use kyrax_consensus::{
+    select_highest_qc, BlockProposal, ConsensusVote, HeightConsensusState, NewViewMessage,
+    QuorumCertificate, QuorumModel, SignedConsensusVote, SignedNewView, SignedProposal,
+    SignedViewChange, ViewChangeMessage, VotePhase,
+};
 use kyrax_cryptography::KeyPair;
-use kyrax_storage::{BatchOp, StorageBackend, StorageNamespace, VALIDATOR_WATERMARK_KEY};
+use kyrax_storage::{
+    BatchOp, StorageBackend, StorageNamespace, CONSENSUS_HEIGHT_STATE_KEY, VALIDATOR_WATERMARK_KEY,
+};
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256, Round};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -226,6 +232,124 @@ impl ValidatorNode {
         let signed = self.build_and_sign_vote(height, round, phase, block_hash)?;
         self.watermark = candidate;
         Ok(signed)
+    }
+
+    /// Signs a `BlockProposal` via `KeyManager` without exposing raw private key material.
+    pub fn sign_proposal(
+        &self,
+        height: BlockHeight,
+        round: Round,
+        block_hash: Hash256,
+        justification_qc: Option<QuorumCertificate>,
+    ) -> Result<SignedProposal, ValidatorError> {
+        let proposal = BlockProposal {
+            chain_id: self.chain_id.clone(),
+            height,
+            round,
+            block_hash,
+            proposer: self.key_manager.address(),
+            justification_qc,
+        };
+        let digest = proposal
+            .signing_digest()
+            .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        let signature = self.key_manager.sign_digest(digest.as_bytes())?;
+        Ok(SignedProposal {
+            proposal,
+            proposer_public_key: self.key_manager.public_key(),
+            signature,
+        })
+    }
+
+    /// Signs a `ViewChangeMessage` via `KeyManager`.
+    pub fn sign_view_change(
+        &self,
+        height: BlockHeight,
+        new_round: Round,
+        highest_qc: Option<QuorumCertificate>,
+    ) -> Result<SignedViewChange, ValidatorError> {
+        let message = ViewChangeMessage {
+            chain_id: self.chain_id.clone(),
+            height,
+            new_round,
+            highest_qc,
+            sender: self.key_manager.address(),
+        };
+        let digest = message
+            .signing_digest()
+            .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        let signature = self.key_manager.sign_digest(digest.as_bytes())?;
+        Ok(SignedViewChange {
+            message,
+            sender_public_key: self.key_manager.public_key(),
+            signature,
+        })
+    }
+
+    /// Aggregates verified `ViewChange` quorum and signs a `NewViewMessage` via `KeyManager`.
+    pub fn build_and_sign_new_view(
+        &self,
+        height: BlockHeight,
+        new_round: Round,
+        view_changes: Vec<SignedViewChange>,
+        model: &QuorumModel,
+    ) -> Result<SignedNewView, ValidatorError> {
+        let selected_qc =
+            select_highest_qc(&self.chain_id, height, new_round, &view_changes, model)
+                .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        let message = NewViewMessage {
+            chain_id: self.chain_id.clone(),
+            height,
+            new_round,
+            proposer: self.key_manager.address(),
+            selected_qc,
+            view_changes,
+        };
+        let digest = message
+            .signing_digest()
+            .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        let signature = self.key_manager.sign_digest(digest.as_bytes())?;
+        let signed = SignedNewView {
+            message,
+            proposer_public_key: self.key_manager.public_key(),
+            signature,
+        };
+        signed
+            .verify(&self.chain_id, model)
+            .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        Ok(signed)
+    }
+
+    /// Atomically persists the current `HeightConsensusState` snapshot to `store`.
+    pub fn save_height_state(
+        store: &mut dyn StorageBackend,
+        state: &HeightConsensusState,
+    ) -> Result<(), ValidatorError> {
+        let bytes = state
+            .to_bytes()
+            .map_err(|e| ValidatorError::PersistenceError(e.to_string()))?;
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::ValidatorState,
+                key: CONSENSUS_HEIGHT_STATE_KEY.to_vec(),
+                value: bytes,
+            }])
+            .map_err(|e| ValidatorError::PersistenceError(e.to_string()))
+    }
+
+    /// Loads persisted `HeightConsensusState` from `store` (fail-closed on corruption).
+    pub fn load_height_state(
+        store: &dyn StorageBackend,
+    ) -> Result<Option<HeightConsensusState>, ValidatorError> {
+        match store
+            .get(StorageNamespace::ValidatorState, CONSENSUS_HEIGHT_STATE_KEY)
+            .map_err(|e| ValidatorError::PersistenceError(e.to_string()))?
+        {
+            Some(bytes) => HeightConsensusState::from_bytes(&bytes)
+                .map(Some)
+                .map_err(|e| ValidatorError::PersistenceError(e.to_string())),
+            None => Ok(None),
+        }
     }
 }
 

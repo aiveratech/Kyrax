@@ -1,6 +1,8 @@
 //! # kyrax-consensus::view_change
 //!
-//! Multi-round view-change protocol messages and deterministic round timeout driver:
+//! Multi-round block proposal, view-change protocol messages, and deterministic round timeout driver:
+//! - `BlockProposal` / `SignedProposal`: deterministic round-robin proposer's signed proposal bound
+//!   to `(chain_id, height, round, block_hash, justification_qc)`.
 //! - `ViewChangeMessage` / `SignedViewChange`: validator requests transition to `new_round`,
 //!   carrying its highest verified `Prepare` `QuorumCertificate`.
 //! - `NewViewMessage` / `SignedNewView`: deterministic leader for `new_round` aggregates a
@@ -18,6 +20,93 @@ use kyrax_types::{Address, BlockHeight, ChainId, Hash256, Round};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
+
+/// Unsigned block proposal bound to a specific `(chain_id, height, round)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockProposal {
+    pub chain_id: ChainId,
+    pub height: BlockHeight,
+    pub round: Round,
+    pub block_hash: Hash256,
+    pub proposer: Address,
+    pub justification_qc: Option<QuorumCertificate>,
+}
+
+impl BlockProposal {
+    pub fn signing_digest(&self) -> Result<Hash256, ConsensusError> {
+        let bytes =
+            bincode::serialize(self).map_err(|e| ConsensusError::Serialization(e.to_string()))?;
+        Ok(sha256_domain(b"KYRAX_BLOCK_PROPOSAL_V1", &bytes))
+    }
+}
+
+/// Ed25519-signed block proposal verified against the deterministic round proposer.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedProposal {
+    pub proposal: BlockProposal,
+    pub proposer_public_key: PublicKey,
+    pub signature: DigitalSignature,
+}
+
+impl fmt::Debug for SignedProposal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedProposal")
+            .field("proposal", &self.proposal)
+            .field("proposer_public_key", &self.proposer_public_key)
+            .field("signature", &"[64-byte Ed25519]")
+            .finish()
+    }
+}
+
+impl SignedProposal {
+    pub fn sign_with(proposal: BlockProposal, keypair: &KeyPair) -> Result<Self, ConsensusError> {
+        let proposer_public_key = keypair.public_key();
+        if proposer_public_key.derive_address() != proposal.proposer {
+            return Err(ConsensusError::VoterAddressMismatch);
+        }
+        let digest = proposal.signing_digest()?;
+        let signature = keypair.sign(digest.as_bytes());
+        Ok(Self {
+            proposal,
+            proposer_public_key,
+            signature,
+        })
+    }
+
+    pub fn verify(
+        &self,
+        expected_chain_id: &ChainId,
+        model: &QuorumModel,
+    ) -> Result<(), ConsensusError> {
+        if &self.proposal.chain_id != expected_chain_id {
+            return Err(ConsensusError::ChainIdMismatch);
+        }
+        if self.proposer_public_key.derive_address() != self.proposal.proposer {
+            return Err(ConsensusError::VoterAddressMismatch);
+        }
+        let expected_proposer =
+            model.select_proposer_round_robin(self.proposal.height, self.proposal.round)?;
+        if self.proposal.proposer != expected_proposer {
+            return Err(ConsensusError::InvalidNewViewProposer);
+        }
+        let digest = self.proposal.signing_digest()?;
+        self.proposer_public_key
+            .verify(digest.as_bytes(), &self.signature)
+            .map_err(|_| ConsensusError::InvalidSignature)?;
+
+        if let Some(qc) = &self.proposal.justification_qc {
+            qc.verify(expected_chain_id, model)?;
+            if qc.height != self.proposal.height
+                || qc.phase != VotePhase::Prepare
+                || qc.round >= self.proposal.round
+                || qc.block_hash != self.proposal.block_hash
+            {
+                return Err(ConsensusError::InvalidQuorumCertificate);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Unsigned `ViewChange` vote requesting advance to `(height, new_round)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +301,7 @@ impl SignedNewView {
     }
 }
 
-fn select_highest_qc(
+pub fn select_highest_qc(
     expected_chain_id: &ChainId,
     height: BlockHeight,
     new_round: Round,

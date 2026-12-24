@@ -8,22 +8,24 @@
 //! - `ProductionValidator` refuses startup without an external `HsmProvider` AND refuses
 //!   production operation while consensus remains unproven.
 
+pub mod daemon;
 pub mod metrics;
 
 pub use metrics::NodeMetrics;
 
-use kyrax_consensus::CONSENSUS_MATURITY_STATUS;
+use kyrax_consensus::{QuorumModel, ValidatorInfo, CONSENSUS_MATURITY_STATUS};
 use kyrax_cryptography::KeyPair;
 use kyrax_storage::AtomicFileStorage;
-use kyrax_types::ChainId;
+use kyrax_types::{Address, BlockHeight, ChainId, Hash256};
 use kyrax_validator::{
     EphemeralKeyManager, ExternalHsmKeyManager, FileKeyManager, HsmProvider, KeyManager,
     ValidatorNode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const DEFAULT_NODE_STORE_FILE: &str = "node_state.stg";
@@ -48,6 +50,10 @@ pub struct NodeConfig {
     pub metrics_bind: Option<String>,
     pub data_dir: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
+    pub genesis_file: Option<PathBuf>,
+    pub max_height: Option<BlockHeight>,
+    pub block_interval_ms: u64,
+    pub round_timeout_ms: u64,
     pub validator_mode: ValidatorRunMode,
     pub simulated_mode: bool,
 }
@@ -74,6 +80,10 @@ impl NodeConfig {
             metrics_bind: None,
             data_dir: Some(PathBuf::from("./kyrax-devnet-data")),
             key_file: None,
+            genesis_file: None,
+            max_height: None,
+            block_interval_ms: 250,
+            round_timeout_ms: 3_000,
             validator_mode: ValidatorRunMode::DevEphemeral,
             simulated_mode: true,
         })
@@ -298,6 +308,42 @@ impl GenesisConfig {
 
         Ok(())
     }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, NodeError> {
+        let raw = fs::read_to_string(path).map_err(|e| {
+            NodeError::InvalidGenesis(format!(
+                "failed to read genesis file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let parsed: Self = serde_json::from_str(&raw).map_err(|e| {
+            NodeError::InvalidGenesis(format!(
+                "failed to parse genesis JSON '{}': {e}",
+                path.display()
+            ))
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn to_quorum_model(&self) -> Result<QuorumModel, NodeError> {
+        self.validate()?;
+        let mut infos = Vec::with_capacity(self.validators.len());
+        for v in &self.validators {
+            let hex_part = v
+                .address
+                .strip_prefix("kyx1_")
+                .ok_or_else(|| NodeError::InvalidGenesis("missing kyx1_ prefix".into()))?;
+            let parsed = Hash256::from_hex(hex_part)
+                .map_err(|e| NodeError::InvalidGenesis(format!("invalid validator hex: {e}")))?;
+            infos.push(ValidatorInfo {
+                address: Address::from_bytes(*parsed.as_bytes()),
+                voting_power: v.voting_power,
+                active: true,
+            });
+        }
+        QuorumModel::new(infos).map_err(|e| NodeError::InvalidGenesis(e.to_string()))
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -320,6 +366,8 @@ pub enum NodeError {
     StorageError(String),
     #[error("validator initialization or watermark recovery failed: {0}")]
     ValidatorInitError(String),
+    #[error("network/daemon runtime error: {0}")]
+    RuntimeError(String),
 }
 
 #[cfg(test)]
