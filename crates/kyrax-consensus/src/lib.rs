@@ -4,21 +4,21 @@
 //! The original KYRAX consensus protocol is currently in Phase 2 RESEARCH.
 //! No unproven algorithm in this crate may secure real economic value or Mainnet assets.
 //!
-//! Audit hardening (Phase A & B):
+//! Audit hardening (Phase A, B & C):
 //! - `SignedConsensusVote` with mandatory Ed25519 signature, derived-address, and `chain_id` checks
 //! - Overflow-safe `u128` quorum arithmetic and deduplicated `QuorumModel` validator registry
 //! - Strict `Prepare -> PreCommit -> Commit` phase transition enforcement inside a single round
 //! - Verifiable, deduplicated `EquivocationEvidence` excluding equivocators from vote tallies
+//! - `QuorumCertificate` verification and `HeightConsensusState` cross-round lock carrying
 //!
 //! Remaining unimplemented layers (tracked in `KYRAX_CONSENSUS_SECURITY_AUDIT.md`):
-//! - Multi-round view-change / cross-round lock carrying (`KYRAX-AUD-006`)
-//! - Crash-safe persistent storage & WAL recovery (`KYRAX-AUD-003`)
 //! - Live P2P transport, rate limiting, and future-round buffering (`KYRAX-AUD-011`)
+//! - Constant-size signature deserializer hardening (`KYRAX-AUD-012`)
 
 use kyrax_cryptography::{sha256_domain, DigitalSignature, KeyPair, PublicKey};
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256, Round};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
 
@@ -259,8 +259,7 @@ impl QuorumModel {
 
 /// Phase 2 state-machine tracking a single height/round with mandatory signature verification,
 /// strict `Prepare -> PreCommit -> Commit` transitions, and deduplicated equivocation evidence.
-///
-/// NOTE: Multi-round view-change and disk persistence are NOT implemented yet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConsensusRoundState {
     pub chain_id: ChainId,
     pub height: BlockHeight,
@@ -411,6 +410,218 @@ impl ConsensusRoundState {
         }
         Ok(total)
     }
+
+    /// Assembles a verifiable `QuorumCertificate` from non-equivocating signed votes for
+    /// `(phase, hash)` once strict supermajority voting power is reached.
+    pub fn build_quorum_certificate(
+        &self,
+        model: &QuorumModel,
+        phase: VotePhase,
+        hash: Hash256,
+    ) -> Result<QuorumCertificate, ConsensusError> {
+        let votes: Vec<SignedConsensusVote> = self
+            .votes
+            .iter()
+            .filter(|((p, addr), sv)| {
+                *p == phase
+                    && sv.vote.block_hash == hash
+                    && !self.evidence.contains_key(&(*p, *addr))
+            })
+            .map(|(_, sv)| sv.clone())
+            .collect();
+
+        let qc = QuorumCertificate {
+            chain_id: self.chain_id.clone(),
+            height: self.height,
+            round: self.round,
+            phase,
+            block_hash: hash,
+            votes,
+        };
+        qc.verify(&self.chain_id, model)?;
+        Ok(qc)
+    }
+}
+
+/// Cryptographically verifiable proof that a strict > 2/3 supermajority voted for the same
+/// `(chain_id, height, round, phase, block_hash)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuorumCertificate {
+    pub chain_id: ChainId,
+    pub height: BlockHeight,
+    pub round: Round,
+    pub phase: VotePhase,
+    pub block_hash: Hash256,
+    pub votes: Vec<SignedConsensusVote>,
+}
+
+impl QuorumCertificate {
+    /// Verifies chain binding, uniqueness of voters, Ed25519 signatures, field consistency,
+    /// and strict > 2/3 voting power computed in checked `u128`.
+    pub fn verify(
+        &self,
+        expected_chain_id: &ChainId,
+        model: &QuorumModel,
+    ) -> Result<(), ConsensusError> {
+        if &self.chain_id != expected_chain_id {
+            return Err(ConsensusError::ChainIdMismatch);
+        }
+        let mut seen = BTreeSet::new();
+        let mut power = 0u128;
+        for sv in &self.votes {
+            sv.verify(expected_chain_id)?;
+            let v = &sv.vote;
+            if v.height != self.height
+                || v.round != self.round
+                || v.phase != self.phase
+                || v.block_hash != self.block_hash
+            {
+                return Err(ConsensusError::InvalidQuorumCertificate);
+            }
+            if !seen.insert(v.voter) {
+                return Err(ConsensusError::DuplicateVoteInCertificate);
+            }
+            let vp = model.active_power_of(&v.voter);
+            if vp == 0 {
+                return Err(ConsensusError::UnknownValidator);
+            }
+            power = power
+                .checked_add(u128::from(vp))
+                .ok_or(ConsensusError::VotingPowerOverflow)?;
+        }
+        let threshold = model.supermajority_threshold()?;
+        if power < threshold {
+            return Err(ConsensusError::InsufficientQuorumPower);
+        }
+        Ok(())
+    }
+}
+
+/// Multi-round state machine for a single height that preserves `locked_hash`, `locked_round`,
+/// and `locked_qc` across view changes (`round -> round + k`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeightConsensusState {
+    pub chain_id: ChainId,
+    pub height: BlockHeight,
+    pub current_round: Round,
+    pub locked_hash: Option<Hash256>,
+    pub locked_round: Option<Round>,
+    pub locked_qc: Option<QuorumCertificate>,
+    pub finalized_hash: Option<Hash256>,
+    pub round_state: ConsensusRoundState,
+}
+
+impl HeightConsensusState {
+    pub fn new(chain_id: ChainId, height: BlockHeight) -> Self {
+        Self {
+            round_state: ConsensusRoundState::new(chain_id.clone(), height, 0),
+            chain_id,
+            height,
+            current_round: 0,
+            locked_hash: None,
+            locked_round: None,
+            locked_qc: None,
+            finalized_hash: None,
+        }
+    }
+
+    /// Records a signed vote while preserving cross-round lock safety.
+    pub fn record_vote(
+        &mut self,
+        model: &QuorumModel,
+        signed_vote: SignedConsensusVote,
+    ) -> Result<(), ConsensusError> {
+        signed_vote.verify(&self.chain_id)?;
+        let vote = &signed_vote.vote;
+        if vote.height != self.height || vote.round != self.current_round {
+            return Err(ConsensusError::WrongHeightOrRound);
+        }
+        // Cross-round lock safety: reject votes conflicting with an active lock from any round
+        if self
+            .locked_hash
+            .is_some_and(|locked| vote.block_hash != locked)
+        {
+            return Err(ConsensusError::LockedBlockViolation);
+        }
+
+        self.round_state.record_vote(model, signed_vote)?;
+
+        if let Some(round_locked) = self.round_state.locked_hash {
+            if self.locked_round != Some(self.current_round)
+                || self.locked_hash != Some(round_locked)
+            {
+                let qc = self.round_state.build_quorum_certificate(
+                    model,
+                    VotePhase::Prepare,
+                    round_locked,
+                )?;
+                self.locked_hash = Some(round_locked);
+                self.locked_round = Some(self.current_round);
+                self.locked_qc = Some(qc);
+            }
+        }
+
+        if let Some(round_finalized) = self.round_state.finalized_hash {
+            if self
+                .finalized_hash
+                .is_some_and(|prev| prev != round_finalized)
+            {
+                return Err(ConsensusError::SafetyInvariantViolation);
+            }
+            self.finalized_hash = Some(round_finalized);
+        }
+        Ok(())
+    }
+
+    /// Advances monotonically to `new_round`, verifying any justifying `Prepare` QC and
+    /// carrying the active lock safely into the new round.
+    pub fn advance_round(
+        &mut self,
+        new_round: Round,
+        justification_qc: Option<QuorumCertificate>,
+        model: &QuorumModel,
+    ) -> Result<(), ConsensusError> {
+        if self.finalized_hash.is_some() {
+            return Err(ConsensusError::AlreadyFinalized);
+        }
+        if new_round <= self.current_round {
+            return Err(ConsensusError::InvalidRoundTransition);
+        }
+
+        if let Some(qc) = justification_qc {
+            qc.verify(&self.chain_id, model)?;
+            if qc.height != self.height || qc.phase != VotePhase::Prepare || qc.round >= new_round {
+                return Err(ConsensusError::InvalidQuorumCertificate);
+            }
+            match self.locked_round {
+                Some(r) if qc.round == r && self.locked_hash != Some(qc.block_hash) => {
+                    return Err(ConsensusError::SafetyInvariantViolation);
+                }
+                Some(r) if qc.round < r => {
+                    // Older lock must never overwrite a newer lock
+                }
+                _ => {
+                    self.locked_hash = Some(qc.block_hash);
+                    self.locked_round = Some(qc.round);
+                    self.locked_qc = Some(qc);
+                }
+            }
+        }
+
+        self.current_round = new_round;
+        self.round_state = ConsensusRoundState::new(self.chain_id.clone(), self.height, new_round);
+        Ok(())
+    }
+
+    /// Canonical snapshot encoding for durable crash-recovery storage.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConsensusError> {
+        bincode::serialize(self).map_err(|e| ConsensusError::Serialization(e.to_string()))
+    }
+
+    /// Decodes a persisted height-state snapshot (fail-closed on corruption).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConsensusError> {
+        bincode::deserialize(bytes).map_err(|e| ConsensusError::Serialization(e.to_string()))
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -445,6 +656,16 @@ pub enum ConsensusError {
     LockedBlockViolation,
     #[error("critical safety invariant violated: conflicting finalized hashes")]
     SafetyInvariantViolation,
+    #[error("quorum certificate failed structural or binding checks")]
+    InvalidQuorumCertificate,
+    #[error("duplicate voter detected inside quorum certificate")]
+    DuplicateVoteInCertificate,
+    #[error("quorum certificate lacks strict >2/3 voting power")]
+    InsufficientQuorumPower,
+    #[error("cannot advance to a round less than or equal to the current round")]
+    InvalidRoundTransition,
+    #[error("height is already finalized and cannot advance rounds")]
+    AlreadyFinalized,
     #[error("consensus algorithm is still in unproven research phase")]
     NotProductionReady,
 }
@@ -741,5 +962,246 @@ mod tests {
             model.select_proposer_round_robin(0, 0).unwrap(),
             model.select_proposer_round_robin(4, 0).unwrap()
         );
+    }
+
+    #[test]
+    fn multi_round_view_change_preserves_locked_block_and_blocks_fork() {
+        let chain_id = test_chain_id();
+        let (model, keys) = sample_validators_and_keys(4);
+        let mut hstate = HeightConsensusState::new(chain_id.clone(), 77);
+        let block_a = Hash256::from_bytes([0xaa; 32]);
+        let block_b = Hash256::from_bytes([0xbb; 32]);
+
+        // Round 0 achieves Prepare quorum for block_a and captures locked_qc
+        for kp in &keys[0..3] {
+            hstate
+                .record_vote(
+                    &model,
+                    signed_vote(&chain_id, 77, 0, VotePhase::Prepare, block_a, kp),
+                )
+                .unwrap();
+        }
+        assert_eq!(hstate.locked_hash, Some(block_a));
+        assert_eq!(hstate.locked_round, Some(0));
+        let lock_qc = hstate.locked_qc.clone().expect("Prepare QC captured");
+
+        // Advance to round 1 carrying lock_qc
+        hstate.advance_round(1, Some(lock_qc), &model).unwrap();
+        assert_eq!(hstate.current_round, 1);
+        assert_eq!(hstate.locked_hash, Some(block_a));
+
+        // Conflicting vote for block_b in round 1 MUST be rejected by cross-round lock
+        assert_eq!(
+            hstate
+                .record_vote(
+                    &model,
+                    signed_vote(&chain_id, 77, 1, VotePhase::Prepare, block_b, &keys[0]),
+                )
+                .unwrap_err(),
+            ConsensusError::LockedBlockViolation
+        );
+
+        // Completing Prepare -> PreCommit -> Commit for block_a in round 1 finalizes safely
+        for phase in [VotePhase::Prepare, VotePhase::PreCommit, VotePhase::Commit] {
+            for kp in &keys[0..3] {
+                hstate
+                    .record_vote(&model, signed_vote(&chain_id, 77, 1, phase, block_a, kp))
+                    .unwrap();
+            }
+        }
+        assert_eq!(hstate.finalized_hash, Some(block_a));
+        assert_eq!(
+            hstate.advance_round(2, None, &model).unwrap_err(),
+            ConsensusError::AlreadyFinalized
+        );
+    }
+
+    #[test]
+    fn advance_round_rejects_backwards_round_and_duplicate_or_insufficient_qc() {
+        let chain_id = test_chain_id();
+        let (model, keys) = sample_validators_and_keys(4);
+        let mut hstate = HeightConsensusState::new(chain_id.clone(), 88);
+        let block_a = Hash256::from_bytes([0xaa; 32]);
+
+        assert_eq!(
+            hstate.advance_round(0, None, &model).unwrap_err(),
+            ConsensusError::InvalidRoundTransition
+        );
+
+        let v0 = signed_vote(&chain_id, 88, 0, VotePhase::Prepare, block_a, &keys[0]);
+        let v1 = signed_vote(&chain_id, 88, 0, VotePhase::Prepare, block_a, &keys[1]);
+        let insufficient_qc = QuorumCertificate {
+            chain_id: chain_id.clone(),
+            height: 88,
+            round: 0,
+            phase: VotePhase::Prepare,
+            block_hash: block_a,
+            votes: vec![v0.clone(), v1],
+        };
+        assert_eq!(
+            hstate
+                .advance_round(1, Some(insufficient_qc), &model)
+                .unwrap_err(),
+            ConsensusError::InsufficientQuorumPower
+        );
+
+        let dup_qc = QuorumCertificate {
+            chain_id,
+            height: 88,
+            round: 0,
+            phase: VotePhase::Prepare,
+            block_hash: block_a,
+            votes: vec![v0.clone(), v0.clone(), v0],
+        };
+        assert_eq!(
+            hstate.advance_round(1, Some(dup_qc), &model).unwrap_err(),
+            ConsensusError::DuplicateVoteInCertificate
+        );
+    }
+
+    #[test]
+    fn height_state_snapshot_roundtrip_preserves_lock() {
+        let chain_id = test_chain_id();
+        let (model, keys) = sample_validators_and_keys(4);
+        let mut hstate = HeightConsensusState::new(chain_id.clone(), 91);
+        let block_a = Hash256::from_bytes([0x55; 32]);
+        for kp in &keys[0..3] {
+            hstate
+                .record_vote(
+                    &model,
+                    signed_vote(&chain_id, 91, 0, VotePhase::Prepare, block_a, kp),
+                )
+                .unwrap();
+        }
+        let encoded = hstate.to_bytes().unwrap();
+        let restored = HeightConsensusState::from_bytes(&encoded).unwrap();
+        assert_eq!(restored.locked_hash, Some(block_a));
+        assert_eq!(restored.locked_round, Some(0));
+        assert!(restored.locked_qc.is_some());
+    }
+
+    #[test]
+    fn weighted_asymmetric_byzantine_boundary_respects_two_thirds_quorum() {
+        let chain_id = test_chain_id();
+        let keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate()).collect();
+        let weights = [40u64, 30, 20, 10]; // total = 100, threshold = 67
+        let model = QuorumModel::new(
+            keys.iter()
+                .zip(weights)
+                .map(|(kp, voting_power)| ValidatorInfo {
+                    address: kp.public_key().derive_address(),
+                    voting_power,
+                    active: true,
+                })
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(model.supermajority_threshold().unwrap(), 67);
+
+        let block_a = Hash256::from_bytes([0xa1; 32]);
+        let mut round = ConsensusRoundState::new(chain_id.clone(), 200, 0);
+
+        // 40 + 20 = 60 (< 67) MUST NOT lock
+        round
+            .record_vote(
+                &model,
+                signed_vote(&chain_id, 200, 0, VotePhase::Prepare, block_a, &keys[0]),
+            )
+            .unwrap();
+        round
+            .record_vote(
+                &model,
+                signed_vote(&chain_id, 200, 0, VotePhase::Prepare, block_a, &keys[2]),
+            )
+            .unwrap();
+        assert_eq!(round.locked_hash, None);
+
+        // Adding 10 weight (40 + 20 + 10 = 70 >= 67) locks block_a
+        round
+            .record_vote(
+                &model,
+                signed_vote(&chain_id, 200, 0, VotePhase::Prepare, block_a, &keys[3]),
+            )
+            .unwrap();
+        assert_eq!(round.locked_hash, Some(block_a));
+    }
+
+    #[test]
+    fn rejects_cross_phase_hash_switching_before_lock() {
+        let chain_id = test_chain_id();
+        let (model, keys) = sample_validators_and_keys(4);
+        let mut round = ConsensusRoundState::new(chain_id.clone(), 201, 0);
+        let a = Hash256::from_bytes([0x0a; 32]);
+        let b = Hash256::from_bytes([0x0b; 32]);
+        let c = Hash256::from_bytes([0x0c; 32]);
+
+        round
+            .record_vote(
+                &model,
+                signed_vote(&chain_id, 201, 0, VotePhase::Prepare, a, &keys[0]),
+            )
+            .unwrap();
+        assert_eq!(
+            round
+                .record_vote(
+                    &model,
+                    signed_vote(&chain_id, 201, 0, VotePhase::PreCommit, b, &keys[0]),
+                )
+                .unwrap_err(),
+            ConsensusError::PrematureVotePhase
+        );
+        assert_eq!(
+            round
+                .record_vote(
+                    &model,
+                    signed_vote(&chain_id, 201, 0, VotePhase::Commit, c, &keys[0]),
+                )
+                .unwrap_err(),
+            ConsensusError::PrematureVotePhase
+        );
+    }
+
+    #[test]
+    fn multi_round_partition_heal_prevents_stale_round_fork_and_finalizes() {
+        let chain_id = test_chain_id();
+        let (model, keys) = sample_validators_and_keys(4);
+        let mut hstate = HeightConsensusState::new(chain_id.clone(), 300);
+        let block_a = Hash256::from_bytes([0x33; 32]);
+        let block_b = Hash256::from_bytes([0x44; 32]);
+
+        // Round 0 locks block_a
+        for kp in &keys[0..3] {
+            hstate
+                .record_vote(
+                    &model,
+                    signed_vote(&chain_id, 300, 0, VotePhase::Prepare, block_a, kp),
+                )
+                .unwrap();
+        }
+        let qc0 = hstate.locked_qc.clone().unwrap();
+
+        // Partitioned round 1 times out without quorum; stale/conflicting vote rejected
+        hstate.advance_round(1, Some(qc0.clone()), &model).unwrap();
+        assert_eq!(
+            hstate
+                .record_vote(
+                    &model,
+                    signed_vote(&chain_id, 300, 1, VotePhase::Prepare, block_b, &keys[3]),
+                )
+                .unwrap_err(),
+            ConsensusError::LockedBlockViolation
+        );
+
+        // Partition heals in round 2 carrying original lock; finalizes block_a
+        hstate.advance_round(2, Some(qc0), &model).unwrap();
+        assert_eq!(hstate.locked_hash, Some(block_a));
+        for phase in [VotePhase::Prepare, VotePhase::PreCommit, VotePhase::Commit] {
+            for kp in &keys[0..3] {
+                hstate
+                    .record_vote(&model, signed_vote(&chain_id, 300, 2, phase, block_a, kp))
+                    .unwrap();
+            }
+        }
+        assert_eq!(hstate.finalized_hash, Some(block_a));
     }
 }

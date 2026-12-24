@@ -1,17 +1,31 @@
 //! # kyrax-storage
 //!
 //! Pluggable storage abstraction separating ledger/state logic from physical disk engines.
-//! Phase 3 adds typed namespace metadata keys (`LATEST_HEIGHT_KEY`, `LATEST_STATE_ROOT_KEY`)
-//! while keeping persistent engine selection (RocksDB vs redb) decoupled.
+//! Phase 3 adds typed namespace metadata keys (`LATEST_HEIGHT_KEY`, `LATEST_STATE_ROOT_KEY`).
+//! Phase C security remediation adds `VALIDATOR_WATERMARK_KEY`, `CONSENSUS_HEIGHT_STATE_KEY`,
+//! and `AtomicFileStorage` (fsync + atomic rename + SHA-256 checksum, fail-closed on corruption)
+//! for local devnet and crash-recovery testing.
+//!
+//! NOTE: High-throughput embedded engines (RocksDB vs redb) remain planned for later phases.
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const LATEST_HEIGHT_KEY: &[u8] = b"meta:latest_height";
 pub const LATEST_STATE_ROOT_KEY: &[u8] = b"meta:latest_state_root";
+pub const VALIDATOR_WATERMARK_KEY: &[u8] = b"validator:signing_watermark";
+pub const CONSENSUS_HEIGHT_STATE_KEY: &[u8] = b"consensus:height_state";
+
+const FILE_MAGIC: &[u8; 8] = b"KYXSTG01";
+const CHECKSUM_LEN: usize = 32;
 
 /// Logical namespace separating block, transaction index, state, and metadata keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum StorageNamespace {
     Blocks,
     BlockIndex,
@@ -35,7 +49,7 @@ pub enum BatchOp {
     },
 }
 
-/// Trait implemented by persistent KV engines (RocksDB/redb evaluated in Phase 3) and test doubles.
+/// Trait implemented by persistent KV engines and deterministic test doubles.
 pub trait StorageBackend: Send + Sync {
     fn get(&self, ns: StorageNamespace, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError>;
     fn apply_batch(&mut self, ops: Vec<BatchOp>) -> Result<(), StorageError>;
@@ -96,7 +110,124 @@ impl StorageBackend for InMemoryStorage {
     }
 }
 
-#[derive(Debug, Error)]
+/// Crash-safe, fail-closed single-file KV store for local devnet watermark and consensus
+/// state recovery. Commits use write-to-temp, `sync_all()`, atomic rename, and SHA-256 verification.
+pub struct AtomicFileStorage {
+    path: PathBuf,
+    entries: BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>>,
+}
+
+impl AtomicFileStorage {
+    /// Opens an existing snapshot file (failing closed on corruption) or creates an empty store.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        if !path.exists() {
+            return Ok(Self {
+                path,
+                entries: BTreeMap::new(),
+            });
+        }
+
+        let mut raw = Vec::new();
+        File::open(&path)
+            .map_err(|e| StorageError::Io(e.to_string()))?
+            .read_to_end(&mut raw)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+
+        let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
+        if raw.len() < header_len || &raw[..FILE_MAGIC.len()] != FILE_MAGIC {
+            return Err(StorageError::Corruption);
+        }
+
+        let stored_checksum = &raw[FILE_MAGIC.len()..header_len];
+        let payload = &raw[header_len..];
+        let computed = Sha256::digest(payload);
+        if computed.as_slice() != stored_checksum {
+            return Err(StorageError::Corruption);
+        }
+
+        let entries: BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>> =
+            bincode::deserialize(payload).map_err(|_| StorageError::Corruption)?;
+
+        Ok(Self { path, entries })
+    }
+
+    fn flush_atomic(
+        &self,
+        snapshot: &BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>>,
+    ) -> Result<(), StorageError> {
+        let payload = bincode::serialize(snapshot).map_err(|e| StorageError::Io(e.to_string()))?;
+        let checksum = Sha256::digest(&payload);
+
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
+
+        let tmp_name = format!(
+            ".{}.tmp",
+            self.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("kyrax_store")
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        file.write_all(FILE_MAGIC)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        file.write_all(&checksum)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        file.write_all(&payload)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        drop(file);
+
+        fs::rename(&tmp_path, &self.path).map_err(|e| StorageError::Io(e.to_string()))?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
+impl StorageBackend for AtomicFileStorage {
+    fn get(&self, ns: StorageNamespace, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(self.entries.get(&(ns, key.to_vec())).cloned())
+    }
+
+    fn apply_batch(&mut self, ops: Vec<BatchOp>) -> Result<(), StorageError> {
+        // Apply to a staged clone so failed disk flush never corrupts in-memory state
+        let mut staged = self.entries.clone();
+        for op in ops {
+            match op {
+                BatchOp::Put {
+                    namespace,
+                    key,
+                    value,
+                } => {
+                    staged.insert((namespace, key), value);
+                }
+                BatchOp::Delete { namespace, key } => {
+                    staged.remove(&(namespace, key));
+                }
+            }
+        }
+        self.flush_atomic(&staged)?;
+        self.entries = staged;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum StorageError {
     #[error("storage I/O error: {0}")]
     Io(String),
@@ -107,6 +238,15 @@ pub enum StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("kyrax_{label}_{nanos}.stg"))
+    }
 
     #[test]
     fn batch_put_and_delete_isolate_namespaces() {
@@ -159,5 +299,41 @@ mod tests {
                 .unwrap(),
             Some(vec![0x9a; 32])
         );
+    }
+
+    #[test]
+    fn atomic_file_storage_persists_across_reopen_and_fails_closed_on_corruption() {
+        let path = unique_temp_path("atomic_roundtrip");
+        {
+            let mut store = AtomicFileStorage::open(&path).unwrap();
+            store
+                .apply_batch(vec![BatchOp::Put {
+                    namespace: StorageNamespace::ValidatorState,
+                    key: VALIDATOR_WATERMARK_KEY.to_vec(),
+                    value: b"wm-v1".to_vec(),
+                }])
+                .unwrap();
+        }
+        {
+            let reopened = AtomicFileStorage::open(&path).unwrap();
+            assert_eq!(
+                reopened
+                    .get(StorageNamespace::ValidatorState, VALIDATOR_WATERMARK_KEY)
+                    .unwrap(),
+                Some(b"wm-v1".to_vec())
+            );
+        }
+
+        // Flip one byte to simulate corruption; open MUST fail closed
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            AtomicFileStorage::open(&path).err(),
+            Some(StorageError::Corruption)
+        );
+
+        let _ = fs::remove_file(&path);
     }
 }

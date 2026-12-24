@@ -189,6 +189,7 @@ dependencies = [
 name = "kyrax-cryptography"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "ed25519-dalek",
  "kyrax-types",
  "rand",
@@ -224,6 +225,8 @@ dependencies = [
 name = "kyrax-network"
 version = "0.1.0"
 dependencies = [
+ "kyrax-consensus",
+ "kyrax-cryptography",
  "kyrax-types",
  "serde",
  "thiserror",
@@ -252,6 +255,9 @@ dependencies = [
 name = "kyrax-storage"
 version = "0.1.0"
 dependencies = [
+ "bincode",
+ "serde",
+ "sha2",
  "thiserror",
 ]
 
@@ -268,9 +274,12 @@ dependencies = [
 name = "kyrax-validator"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "kyrax-consensus",
  "kyrax-cryptography",
+ "kyrax-storage",
  "kyrax-types",
+ "serde",
  "thiserror",
 ]
 

@@ -72,16 +72,43 @@ pub struct DigitalSignature(#[serde(with = "serde_sig")] pub [u8; SIGNATURE_LEN]
 
 mod serde_sig {
     use super::SIGNATURE_LEN;
+    use serde::de::{self, SeqAccess, Visitor};
     use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    struct SigVisitor;
+
+    impl<'de> Visitor<'de> for SigVisitor {
+        type Value = [u8; SIGNATURE_LEN];
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "exactly {SIGNATURE_LEN} signature bytes")
+        }
+
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = [0u8; SIGNATURE_LEN];
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+            }
+            if seq.next_element::<u8>()?.is_some() {
+                return Err(de::Error::invalid_length(SIGNATURE_LEN + 1, &self));
+            }
+            Ok(out)
+        }
+    }
 
     pub fn serialize<S: Serializer>(bytes: &[u8; SIGNATURE_LEN], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(bytes)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; SIGNATURE_LEN], D::Error> {
-        let v: Vec<u8> = serde::Deserialize::deserialize(d)?;
-        v.try_into()
-            .map_err(|_| serde::de::Error::custom("expected 64-byte signature"))
+        d.deserialize_bytes(SigVisitor)
     }
 }
 
@@ -153,5 +180,22 @@ mod tests {
         let kp = KeyPair::generate();
         let rendered = format!("{kp:?}");
         assert!(rendered.contains("REDACTED"));
+    }
+
+    #[test]
+    fn signature_bincode_roundtrip_and_length_bounds() {
+        let kp = KeyPair::generate();
+        let sig = kp.sign(b"kyrax-serde-sig-test");
+        let encoded = bincode::serialize(&sig).unwrap();
+        let decoded: DigitalSignature = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(sig.0, decoded.0);
+
+        // Wrong-length payload (too short) MUST fail cleanly
+        let short_payload = bincode::serialize(&vec![0u8; 32]).unwrap();
+        assert!(bincode::deserialize::<DigitalSignature>(&short_payload).is_err());
+
+        // Oversized payload MUST fail cleanly
+        let long_payload = bincode::serialize(&vec![0u8; SIGNATURE_LEN + 1]).unwrap();
+        assert!(bincode::deserialize::<DigitalSignature>(&long_payload).is_err());
     }
 }

@@ -23,22 +23,22 @@ bulgu ile **doğrulanmış kod kusurları** ve **henüz uygulanmamış mimari ka
 
 > **Kesin Değerlendirme:** Mevcut `kyrax-consensus`, `kyrax-validator`, `kyrax-network` ve `kyrax-node` kodu **Mainnet veya gerçek ekonomik değer taşıyan hiçbir ağ için uygun değildir**.
 
-### Özet Bulgu Tablosu (Faz A & B Uygulama Sonrası)
+### Özet Bulgu Tablosu (Faz A, B, C & D Uygulama Sonrası)
 
 | ID | Önem | Tür | Başlık | İlgili Denetim Başlığı | Güncel Durum |
 |---|---|---|---|---|---|
 | KYRAX-AUD-001 | **Kritik** | Doğrulanmış Kod Bulgusu | `ConsensusVote` kriptografik imza, açık anahtar ve `chain_id` doğrulaması içermiyor | 1 | **Düzeltildi (Faz A)** |
 | KYRAX-AUD-002 | **Kritik** | Doğrulanmış Kod Bulgusu | `PreCommit` quorum olmadan ve hatta `Prepare` olmadan `Commit` finalization mümkün | 2, 3 | **Düzeltildi (Faz B)** |
-| KYRAX-AUD-003 | **Kritik** | Mimari Eksiklik | Node yeniden başlatıldığında konsensüs durumu ve `SigningWatermark` kalıcı olarak geri yüklenmiyor | 9 | Açık (Faz C) |
+| KYRAX-AUD-003 | **Kritik** | Mimari Eksiklik | Node yeniden başlatıldığında konsensüs durumu ve `SigningWatermark` kalıcı olarak geri yüklenmiyor | 9 | **Düzeltildi (Faz C — `AtomicFileStorage` + write-before-sign; RocksDB/redb ve kalıcı CLI anahtarı gelecekte)** |
 | KYRAX-AUD-004 | **Kritik** | Doğrulanmış Kod Bulgusu | `supermajority_threshold` içinde `u64::saturating_mul(2)` ve unchecked `.sum()` nedeniyle quorum eşiği bozulabiliyor | 6 | **Düzeltildi (Faz A)** |
 | KYRAX-AUD-005 | **Yüksek** | Doğrulanmış Kod Bulgusu | `Prepare → PreCommit → Commit` aşama geçişleri ve `PreCommit` durumu uygulanmıyor | 2 | **Düzeltildi (Faz B)** |
-| KYRAX-AUD-006 | **Yüksek** | Mimari Eksiklik | Round değişimi (`ViewChange` / `NewView`) ve turlar arası `locked_hash` taşınması yok | 4 | Açık (Faz C) |
+| KYRAX-AUD-006 | **Yüksek** | Mimari Eksiklik | Round değişimi (`ViewChange` / `NewView`) ve turlar arası `locked_hash` taşınması yok | 4 | **Düzeltildi (Faz C — `QuorumCertificate` + `HeightConsensusState`; ağ timeout sürücüsü gelecekte)** |
 | KYRAX-AUD-007 | **Yüksek** | Doğrulanmış Kod Bulgusu | `ValidatorNode::safe_sign_proposal_digest` alan ayrımı, `chain_id`, `height`, `round` ve `VotePhase` olmadan ham hash imzalıyor | 1, 7 | **Düzeltildi (Faz A)** |
 | KYRAX-AUD-008 | **Yüksek** | Doğrulanmış Kod Bulgusu | `EquivocationEvidence` kriptografik olarak doğrulanamıyor, tekilleştirilmiyor/sınırlanmıyor ve çatışmalı ilk oy haritada kalıyor | 5 | **Düzeltildi (Faz B)** |
 | KYRAX-AUD-009 | **Orta** | Doğrulanmış Kod Bulgusu | `QuorumModel` içinde mükerrer doğrulayıcı adresleri `total_active_power` ile `active_power_of` arasında tutarsızlık yaratıyor | 6 | **Düzeltildi (Faz A)** |
 | KYRAX-AUD-010 | **Orta** | Doğrulanmış Kod Bulgusu | Kilitlenme öncesinde aynı validator aynı `(height, round)` içinde farklı fazlarda farklı hash’lere oy verebiliyor | 7 | **Düzeltildi (Faz B)** |
-| KYRAX-AUD-011 | **Düşük / Mimari** | Mimari Eksiklik | P2P ağ katmanında konsensüs mesajı, rate-limit uygulaması, timeout sürücüsü ve sırasız mesaj tamponu henüz yok | 8 | Açık (Faz D) |
-| KYRAX-AUD-012 | **Bilgilendirici** | Doğrulanmış Gözlem | `GenesisConfig::validate` adres biçimini/uzunluğunu ve toplam oy gücü taşmasını doğrulamıyor; `serde_sig` ön-sınırsız `Vec<u8>` ayırıyor | 6, 8 | Kısmen düzeltildi (`GenesisConfig` tamam, `serde_sig` açık) |
+| KYRAX-AUD-011 | **Düşük / Mimari** | Mimari Eksiklik | P2P ağ katmanında konsensüs mesajı, rate-limit uygulaması, timeout sürücüsü ve sırasız mesaj tamponu henüz yok | 8 | **Kısmen düzeltildi (Faz D — `NetworkMessage` zarfları, `PeerRateLimiter`, `FutureMessageBuffer` eklendi; canlı TCP/QUIC transport ve timeout sürücüsü açık)** |
+| KYRAX-AUD-012 | **Bilgilendirici** | Doğrulanmış Gözlem | `GenesisConfig::validate` adres biçimini/uzunluğunu ve toplam oy gücü taşmasını doğrulamıyor; `serde_sig` ön-sınırsız `Vec<u8>` ayırıyor | 6, 8 | **Düzeltildi (Faz D — `GenesisConfig` ve sabit-boyut `SigVisitor`)** |
 
 ---
 

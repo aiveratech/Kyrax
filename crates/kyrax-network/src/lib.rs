@@ -1,14 +1,19 @@
 //! # kyrax-network
 //!
-//! Transport-agnostic P2P protocol interfaces, peer identity envelopes, and rate limiting policies.
-//! Concrete TCP/QUIC transport and Kademlia/peer-discovery implementation are scoped for Phase 5.
+//! Transport-agnostic P2P protocol interfaces, consensus message envelopes, peer rate limiting,
+//! and bounded out-of-order consensus message buffering.
+//!
+//! NOTE: Concrete TCP/QUIC socket transport, encrypted handshake (Noise/TLS), and Kademlia
+//! peer discovery remain planned for live multi-host testnet deployment.
 
-use kyrax_types::{BlockHeight, ChainId, Hash256};
+use kyrax_consensus::{QuorumCertificate, SignedConsensusVote};
+use kyrax_types::{BlockHeight, ChainId, Hash256, Round};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
 
 /// Unique peer identifier derived from node transport public key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub String);
 
 /// Versioned wire message taxonomy.
@@ -24,6 +29,8 @@ pub enum NetworkMessage {
         height: BlockHeight,
         block_hash: Hash256,
     },
+    ConsensusVote(SignedConsensusVote),
+    QuorumCertificate(QuorumCertificate),
     SyncRequest {
         from_height: BlockHeight,
         max_blocks: u16,
@@ -61,6 +68,144 @@ pub fn validate_frame_size(policy: &RateLimitPolicy, byte_len: usize) -> Result<
     Ok(())
 }
 
+/// Deterministic per-peer tumbling-window rate limiter enforcing `max_messages_per_sec`
+/// and `max_inbound_peers` bounds.
+pub struct PeerRateLimiter {
+    policy: RateLimitPolicy,
+    windows: BTreeMap<PeerId, (u64, u32)>, // (window_sec, count)
+}
+
+impl PeerRateLimiter {
+    pub fn new(policy: RateLimitPolicy) -> Self {
+        Self {
+            policy,
+            windows: BTreeMap::new(),
+        }
+    }
+
+    pub fn tracked_peer_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// Checks inbound peer cap and per-second message quota at Unix second `now_sec`.
+    pub fn check_message(&mut self, peer: &PeerId, now_sec: u64) -> Result<(), NetworkError> {
+        if !self.windows.contains_key(peer) && self.windows.len() >= self.policy.max_inbound_peers {
+            return Err(NetworkError::MaxPeersExceeded);
+        }
+        let entry = self.windows.entry(peer.clone()).or_insert((now_sec, 0));
+        if entry.0 != now_sec {
+            *entry = (now_sec, 0);
+        }
+        if entry.1 >= self.policy.max_messages_per_sec {
+            return Err(NetworkError::RateLimited);
+        }
+        entry.1 += 1;
+        Ok(())
+    }
+
+    /// Removes inactive peer entries whose window is strictly older than `cutoff_sec`.
+    pub fn prune_older_than(&mut self, cutoff_sec: u64) {
+        self.windows.retain(|_, (sec, _)| *sec >= cutoff_sec);
+    }
+}
+
+/// Memory-bounded buffer holding early/out-of-order `SignedConsensusVote` messages for future
+/// `(height, round)` slots so brief network jitter does not silently drop valid votes.
+pub struct FutureMessageBuffer {
+    max_height_ahead: u64,
+    max_round_ahead: u64,
+    max_total_messages: usize,
+    max_per_slot: usize,
+    slots: BTreeMap<(BlockHeight, Round), VecDeque<SignedConsensusVote>>,
+    total_count: usize,
+}
+
+impl FutureMessageBuffer {
+    pub fn new(
+        max_height_ahead: u64,
+        max_round_ahead: u64,
+        max_total_messages: usize,
+        max_per_slot: usize,
+    ) -> Self {
+        Self {
+            max_height_ahead,
+            max_round_ahead,
+            max_total_messages,
+            max_per_slot,
+            slots: BTreeMap::new(),
+            total_count: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.total_count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_count == 0
+    }
+
+    /// Buffers a verified future vote if it falls within horizon and memory limits.
+    /// Exact duplicates in the same slot are ignored idempotently.
+    pub fn push(
+        &mut self,
+        current_height: BlockHeight,
+        current_round: Round,
+        vote: SignedConsensusVote,
+    ) -> Result<(), NetworkError> {
+        let target_h = vote.vote.height;
+        let target_r = vote.vote.round;
+        if target_h < current_height || (target_h == current_height && target_r <= current_round) {
+            return Err(NetworkError::StaleMessage);
+        }
+        if target_h.saturating_sub(current_height) > self.max_height_ahead
+            || (target_h == current_height
+                && target_r.saturating_sub(current_round) > self.max_round_ahead)
+        {
+            return Err(NetworkError::MessageTooFarAhead);
+        }
+        if self.total_count >= self.max_total_messages {
+            return Err(NetworkError::BufferFull);
+        }
+        let slot = self.slots.entry((target_h, target_r)).or_default();
+        if slot.iter().any(|existing| existing == &vote) {
+            return Ok(());
+        }
+        if slot.len() >= self.max_per_slot {
+            return Err(NetworkError::BufferFull);
+        }
+        slot.push_back(vote);
+        self.total_count += 1;
+        Ok(())
+    }
+
+    /// Removes and returns all buffered votes targeting `(height, round)`.
+    pub fn drain_ready(&mut self, height: BlockHeight, round: Round) -> Vec<SignedConsensusVote> {
+        if let Some(queue) = self.slots.remove(&(height, round)) {
+            let drained: Vec<SignedConsensusVote> = queue.into_iter().collect();
+            self.total_count = self.total_count.saturating_sub(drained.len());
+            drained
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Drops buffered messages older than `(min_height, min_round)` once finalized/advanced.
+    pub fn prune_below(&mut self, min_height: BlockHeight, min_round: Round) {
+        let stale_keys: Vec<(BlockHeight, Round)> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|(h, r)| *h < min_height || (*h == min_height && *r < min_round))
+            .collect();
+        for key in stale_keys {
+            if let Some(removed) = self.slots.remove(&key) {
+                self.total_count = self.total_count.saturating_sub(removed.len());
+            }
+        }
+    }
+}
+
 /// Abstract P2P transport boundary.
 pub trait PeerNetwork: Send + Sync {
     fn broadcast(&self, message: NetworkMessage) -> Result<(), NetworkError>;
@@ -78,11 +223,38 @@ pub enum NetworkError {
     ChainIdMismatch,
     #[error("peer exceeded rate limit")]
     RateLimited,
+    #[error("maximum inbound peer limit reached")]
+    MaxPeersExceeded,
+    #[error("message is older than or equal to current consensus slot")]
+    StaleMessage,
+    #[error("message exceeds allowed future height/round horizon")]
+    MessageTooFarAhead,
+    #[error("future message buffer capacity reached")]
+    BufferFull,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kyrax_consensus::{ConsensusVote, VotePhase};
+    use kyrax_cryptography::KeyPair;
+
+    fn signed_future_vote(height: BlockHeight, round: Round, hash_byte: u8) -> SignedConsensusVote {
+        let kp = KeyPair::generate();
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        SignedConsensusVote::sign_with(
+            ConsensusVote {
+                chain_id,
+                height,
+                round,
+                phase: VotePhase::Prepare,
+                block_hash: Hash256::from_bytes([hash_byte; 32]),
+                voter: kp.public_key().derive_address(),
+            },
+            &kp,
+        )
+        .unwrap()
+    }
 
     #[test]
     fn enforces_max_payload_frame_size() {
@@ -92,5 +264,57 @@ mod tests {
             validate_frame_size(&policy, policy.max_payload_bytes + 1),
             Err(NetworkError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn rate_limiter_enforces_per_second_quota_and_peer_cap() {
+        let mut limiter = PeerRateLimiter::new(RateLimitPolicy {
+            max_messages_per_sec: 2,
+            max_payload_bytes: 1024,
+            max_inbound_peers: 2,
+        });
+        let p1 = PeerId("peer-1".into());
+        let p2 = PeerId("peer-2".into());
+        let p3 = PeerId("peer-3".into());
+
+        assert!(limiter.check_message(&p1, 100).is_ok());
+        assert!(limiter.check_message(&p1, 100).is_ok());
+        assert_eq!(
+            limiter.check_message(&p1, 100),
+            Err(NetworkError::RateLimited)
+        );
+        // Next second resets quota
+        assert!(limiter.check_message(&p1, 101).is_ok());
+        assert!(limiter.check_message(&p2, 101).is_ok());
+        assert_eq!(
+            limiter.check_message(&p3, 101),
+            Err(NetworkError::MaxPeersExceeded)
+        );
+        limiter.prune_older_than(101);
+        assert_eq!(limiter.tracked_peer_count(), 2);
+    }
+
+    #[test]
+    fn future_buffer_deduplicates_bounds_horizon_and_drains_ready() {
+        let mut buf = FutureMessageBuffer::new(2, 3, 4, 2);
+        let v_r1 = signed_future_vote(10, 1, 0x11);
+        assert!(buf.push(10, 0, v_r1.clone()).is_ok());
+        // Duplicate ignored without consuming capacity
+        assert!(buf.push(10, 0, v_r1.clone()).is_ok());
+        assert_eq!(buf.len(), 1);
+
+        // Stale & too-far-ahead rejected
+        assert_eq!(
+            buf.push(10, 0, signed_future_vote(10, 0, 0x22)),
+            Err(NetworkError::StaleMessage)
+        );
+        assert_eq!(
+            buf.push(10, 0, signed_future_vote(10, 9, 0x33)),
+            Err(NetworkError::MessageTooFarAhead)
+        );
+
+        let drained = buf.drain_ready(10, 1);
+        assert_eq!(drained, vec![v_r1]);
+        assert!(buf.is_empty());
     }
 }
