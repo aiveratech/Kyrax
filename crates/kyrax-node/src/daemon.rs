@@ -420,9 +420,17 @@ struct NodeRuntime {
     rejected_stale_messages: u64,
     rejected_invalid_messages: u64,
     latest_own_signed_vote: Option<SignedConsensusVote>,
+    halted_reason: Option<String>,
 }
 
 impl NodeRuntime {
+    fn halt_consensus(&mut self, reason: String) {
+        if self.halted_reason.is_none() {
+            warn!(node_id = %self.config.node_id, error = %reason, "Consensus runtime halted after a safety-critical failure.");
+            self.halted_reason = Some(reason);
+        }
+    }
+
     fn status_snapshot(&self) -> NodeRpcStatus {
         let finalized_blocks = self
             .finalized_blocks
@@ -491,6 +499,9 @@ impl NodeRuntime {
     }
 
     fn broadcast(&self, msg: NetworkMessage) {
+        if self.halted_reason.is_some() {
+            return;
+        }
         for handle in self.peers.values() {
             let _ = handle.tx.try_send(msg.clone());
         }
@@ -510,6 +521,9 @@ impl NodeRuntime {
         phase: VotePhase,
         block_hash: Hash256,
     ) {
+        if self.halted_reason.is_some() {
+            return;
+        }
         if self.signed_phases.contains(&(height, round, phase)) {
             return;
         }
@@ -535,8 +549,10 @@ impl NodeRuntime {
                 if let Err(err) = self.hstate.record_vote(&model, signed_vote.clone()) {
                     warn!(node_id = %self.config.node_id, error = %err, "Failed recording own signed vote.");
                 } else {
-                    let _ = ValidatorNode::save_height_state(&mut self.store, &self.hstate);
-                    self.broadcast(NetworkMessage::ConsensusVote(signed_vote));
+                    match ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
+                        Ok(()) => self.broadcast(NetworkMessage::ConsensusVote(signed_vote)),
+                        Err(err) => self.halt_consensus(format!("persist local vote state: {err}")),
+                    }
                 }
             }
             Err(ValidatorError::DoubleSignPrevented)
@@ -559,6 +575,9 @@ impl NodeRuntime {
     }
 
     fn progress_consensus(&mut self) {
+        if self.halted_reason.is_some() {
+            return;
+        }
         let Some(model) = self.model.clone() else {
             return;
         };
@@ -576,8 +595,16 @@ impl NodeRuntime {
         // Drain any already-verified future votes that belong to the active (height, round)
         let ready = self.future_buf.drain_ready(height, round);
         for v in ready {
-            if let Err(err) = self.hstate.record_vote(&model, v) {
-                debug!(node_id = %self.config.node_id, error = %err, "Buffered vote rejected on replay.");
+            let mut staged = self.hstate.clone();
+            match staged.record_vote(&model, v) {
+                Ok(()) => match ValidatorNode::save_height_state(&mut self.store, &staged) {
+                    Ok(()) => self.hstate = staged,
+                    Err(err) => {
+                        self.halt_consensus(format!("persist buffered vote replay: {err}"));
+                        return;
+                    }
+                },
+                Err(err) => debug!(node_id = %self.config.node_id, error = %err, "Buffered vote rejected on replay."),
             }
         }
 
@@ -717,8 +744,10 @@ impl NodeRuntime {
                     .insert((height, new_round), nv.clone());
                 self.view_changes_total += 1;
                 self.timeout_driver.enter_round(new_round, now_ms());
-                let _ = ValidatorNode::save_height_state(&mut self.store, &self.hstate);
-                self.broadcast(NetworkMessage::NewView(nv));
+                match ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
+                    Ok(()) => self.broadcast(NetworkMessage::NewView(nv)),
+                    Err(err) => self.halt_consensus(format!("persist local NewView state: {err}")),
+                }
             }
         }
     }
@@ -730,7 +759,7 @@ impl NodeRuntime {
         commit_qc: QuorumCertificate,
         broadcast_sync: bool,
     ) {
-        if height <= self.finalized_height {
+        if self.halted_reason.is_some() || height <= self.finalized_height {
             return;
         }
         let record = FinalizedBlockRecord {
@@ -767,7 +796,10 @@ impl NodeRuntime {
         self.sent_view_changes.retain(|(h, _)| *h >= next_height);
         self.sent_new_views.retain(|(h, _)| *h >= next_height);
         self.active_new_views.retain(|(h, _), _| *h >= next_height);
-        let _ = ValidatorNode::save_height_state(&mut self.store, &self.hstate);
+        if let Err(err) = ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
+            self.halt_consensus(format!("persist next-height state after finalization: {err}"));
+            return;
+        }
 
         info!(
             node_id = %self.config.node_id,
@@ -778,6 +810,9 @@ impl NodeRuntime {
     }
 
     fn handle_network_message(&mut self, from_peer: PeerId, msg: NetworkMessage) {
+        if self.halted_reason.is_some() {
+            return;
+        }
         match msg {
             NetworkMessage::PeerAnnounce {
                 listen_addr,
@@ -938,7 +973,9 @@ impl NodeRuntime {
 
                 match self.hstate.record_vote(&model, vote) {
                     Ok(()) => {
-                        let _ = ValidatorNode::save_height_state(&mut self.store, &self.hstate);
+                        if let Err(err) = ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
+                            self.halt_consensus(format!("persist inbound vote state: {err}"));
+                        }
                     }
                     Err(_) => {
                         self.rejected_invalid_messages += 1;
@@ -993,7 +1030,9 @@ impl NodeRuntime {
                     self.view_changes_total += 1;
                     self.timeout_driver
                         .enter_round(self.hstate.current_round, now_ms());
-                    let _ = ValidatorNode::save_height_state(&mut self.store, &self.hstate);
+                    if let Err(err) = ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
+                        self.halt_consensus(format!("persist inbound NewView state: {err}"));
+                    }
                 }
             }
             NetworkMessage::Handshake { .. }
@@ -1404,6 +1443,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         rejected_stale_messages: 0,
         rejected_invalid_messages: 0,
         latest_own_signed_vote: None,
+        halted_reason: None,
     }));
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<InboundEvent>();
@@ -1591,6 +1631,10 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                                 from_height: guard.finalized_height + 1,
                                 max_blocks: 32,
                             });
+                            // Never replay consensus state after a safety-critical runtime halt.
+                            if guard.halted_reason.is_some() {
+                                continue;
+                            }
                             // Share current height NewView/ViewChange/proposal/votes with newly connected peer
                             let cur_h = guard.hstate.height;
                             let cur_r = guard.hstate.current_round;
