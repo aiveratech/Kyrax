@@ -147,7 +147,7 @@ fn spawn_node(bin: &str, spec: &NodeSpec, genesis_path: &Path, bootstrap: &str) 
 /// Verifies all 12 multi-process requirements across 4 real OS processes (kyrax-node-1..4):
 /// 1) 4-node startup, 2) P2P discovery, 3) first block finality, 4) identical block hashes,
 /// 5) 1-node shutdown, 6) 3-node quorum finality, 7) node restart & sync,
-/// 8) real 2v2 OS-process network partition & heal, 9) forged vote rejection,
+/// 8) discovery-isolated 2v2 topology & heal (not a network-layer partition), 9) forged vote rejection,
 /// 10) stale/replay rejection, 11) double-finalization rejection, 12) restart state persistence,
 ///
 /// Plus all 6 RPC endpoints (/health, /status, /api/v1/blocks, /api/v1/validators, /api/v1/peers, /metrics).
@@ -433,14 +433,16 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
         "stale vote & replayed frame must be rejected"
     );
 
-    // Scenario 8 & 11: Real 2v2 OS-process Network Partition & Heal + No Double Finalization
-    // Partition: stop node-3 & node-4, then restart them isolated together (node-3 <-> node-4),
-    // while node-1 <-> node-2 remain isolated together. Neither 2-node cluster has >= 267 power.
+    // Scenario 8 & 11: Discovery-isolated 2v2 topology & heal + No Double Finalization.
+    // This is NOT a network-layer partition: node-3/node-4 are restarted on new P2P ports
+    // with only side-B bootstrap discovery. It tests topology isolation and late-QC handling,
+    // but does not prove resistance to a firewall-enforced or packet-level network split.
+    // Neither 2-node cluster has >= 267 voting power.
     guard.kill_slot(2);
     guard.kill_slot(3);
     wait_until(
         Duration::from_secs(10),
-        "partition side A settles to peers=1",
+        "discovery-isolated side A settles to peers=1",
         || {
             specs[..2].iter().all(|s| {
                 http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
@@ -463,7 +465,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
     ));
     wait_until(
         Duration::from_secs(15),
-        "partition side B forms isolated peers=1 link",
+        "discovery-isolated side B forms peers=1 link",
         || {
             specs[2..].iter().all(|s| {
                 http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
@@ -521,7 +523,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
         }
     }
 
-    // Heal partition: reconnect node-3 & node-4 to full cluster -> all 4 converge on identical next height
+    // Heal discovery isolation: reconnect node-3 & node-4 to full cluster -> all 4 converge on identical next height
     let target_heal_h = part_h_a.into_iter().chain(part_h_b).max().unwrap() + 1;
     guard.kill_slot(2);
     guard.kill_slot(3);
