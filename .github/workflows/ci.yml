@@ -95,7 +95,28 @@ jobs:
             h4=$(curl -fsS http://127.0.0.1:26687/status | jq -r .finalized_height || echo 0)
             if [ "${h1}" -ge 2 ] && [ "${h2}" -ge 2 ] && [ "${h3}" -ge 2 ] && [ "${h4}" -ge 2 ]; then
               echo "All 4 Docker validators finalized >= 2"
+
+              p1=$(curl -fsS http://127.0.0.1:26657/status | jq -r .connected_peers)
+              p2=$(curl -fsS http://127.0.0.1:26667/status | jq -r .connected_peers)
+              p3=$(curl -fsS http://127.0.0.1:26677/status | jq -r .connected_peers)
+              p4=$(curl -fsS http://127.0.0.1:26687/status | jq -r .connected_peers)
+              if [ "${p1}" -ne 3 ] || [ "${p2}" -ne 3 ] || [ "${p3}" -ne 3 ] || [ "${p4}" -ne 3 ]; then
+                echo "Expected every Docker validator to have 3 connected peers; got ${p1},${p2},${p3},${p4}"
+                docker compose --profile devnet logs --tail=100
+                exit 1
+              fi
+
+              b1=$(curl -fsS http://127.0.0.1:26657/api/v1/blocks/2 | jq -r .block_hash)
+              b2=$(curl -fsS http://127.0.0.1:26667/api/v1/blocks/2 | jq -r .block_hash)
+              b3=$(curl -fsS http://127.0.0.1:26677/api/v1/blocks/2 | jq -r .block_hash)
+              b4=$(curl -fsS http://127.0.0.1:26687/api/v1/blocks/2 | jq -r .block_hash)
+              if [ "${b1}" != "${b2}" ] || [ "${b1}" != "${b3}" ] || [ "${b1}" != "${b4}" ]; then
+                echo "Docker validators disagree on finalized block 2: ${b1},${b2},${b3},${b4}"
+                exit 1
+              fi
+
               curl -fsS http://127.0.0.1:9101/metrics | grep -q 'kyrax_is_live_network 0'
+              echo "Docker devnet peer topology and finalized block hash agreement verified"
               exit 0
             fi
             sleep 1
