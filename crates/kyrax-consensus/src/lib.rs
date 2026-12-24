@@ -23,6 +23,11 @@ use std::fmt;
 use thiserror::Error;
 
 pub mod sim;
+pub mod view_change;
+
+pub use view_change::{
+    NewViewMessage, RoundTimeoutDriver, SignedNewView, SignedViewChange, ViewChangeMessage,
+};
 
 /// Explicit phase flag guarding accidental production usage.
 pub const CONSENSUS_MATURITY_STATUS: &str = "RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE";
@@ -675,6 +680,10 @@ pub enum ConsensusError {
     InvalidRoundTransition,
     #[error("height is already finalized and cannot advance rounds")]
     AlreadyFinalized,
+    #[error("NewView signer does not match deterministic proposer for target round")]
+    InvalidNewViewProposer,
+    #[error("NewView selected_qc does not match highest verified QC in ViewChange quorum")]
+    InvalidNewViewSelection,
     #[error("consensus algorithm is still in unproven research phase")]
     NotProductionReady,
 }

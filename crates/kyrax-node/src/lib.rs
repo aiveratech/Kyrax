@@ -1,20 +1,30 @@
 //! # kyrax-node
 //!
 //! Full node composition root assembling storage, execution, ledger, consensus, networking,
-//! and validator boundaries. Phase 5 adds `GenesisConfig` validation enforcing the `n >= 4`
-//! minimum BFT topology for local devnet simulations.
+//! metrics, and validator key management boundaries. Enforces fail-closed startup guards:
+//! - `PersistentDevnet` requires a `FileKeyManager` (`key_file`) or explicit `KeyPair`.
+//! - `ProductionValidator` refuses startup without an external `HsmProvider` AND refuses
+//!   production operation while consensus remains `RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE`.
+
+pub mod metrics;
+
+pub use metrics::NodeMetrics;
 
 use kyrax_consensus::CONSENSUS_MATURITY_STATUS;
 use kyrax_cryptography::KeyPair;
 use kyrax_storage::AtomicFileStorage;
 use kyrax_types::ChainId;
-use kyrax_validator::ValidatorNode;
+use kyrax_validator::{
+    EphemeralKeyManager, ExternalHsmKeyManager, FileKeyManager, HsmProvider, KeyManager,
+    ValidatorNode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use thiserror::Error;
 
 pub const DEFAULT_NODE_STORE_FILE: &str = "node_state.stg";
+pub const DEFAULT_VALIDATOR_KEY_FILE: &str = "validator.key";
 
 /// Explicit validator operating mode preventing accidental ephemeral production usage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +42,9 @@ pub struct NodeConfig {
     pub chain_id: ChainId,
     pub p2p_bind: String,
     pub rpc_bind: String,
+    pub metrics_bind: Option<String>,
     pub data_dir: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
     pub validator_mode: ValidatorRunMode,
     pub simulated_mode: bool,
 }
@@ -45,7 +57,9 @@ impl NodeConfig {
                 .map_err(|e| NodeError::InvalidConfig(e.to_string()))?,
             p2p_bind: "0.0.0.0:26656".to_string(),
             rpc_bind: "127.0.0.1:26657".to_string(),
+            metrics_bind: None,
             data_dir: Some(PathBuf::from("./kyrax-devnet-data")),
+            key_file: None,
             validator_mode: ValidatorRunMode::DevEphemeral,
             simulated_mode: true,
         })
@@ -57,16 +71,27 @@ impl NodeConfig {
 }
 
 /// Bootstraps durable `AtomicFileStorage` and restores `SigningWatermark` into `ValidatorNode`.
-/// Refuses production validator mode while consensus remains unproven or when persistent key
-/// material and data directory are absent (fail-closed).
+/// Delegates to `bootstrap_node_with_hsm` with no external HSM provider.
 pub fn bootstrap_node(
     config: &NodeConfig,
     persistent_key: Option<KeyPair>,
 ) -> Result<(AtomicFileStorage, ValidatorNode), NodeError> {
+    bootstrap_node_with_hsm(config, persistent_key, None)
+}
+
+/// Bootstraps durable storage and validator key management with explicit fail-closed guards.
+pub fn bootstrap_node_with_hsm(
+    config: &NodeConfig,
+    persistent_key: Option<KeyPair>,
+    hsm_provider: Option<Box<dyn HsmProvider>>,
+) -> Result<(AtomicFileStorage, ValidatorNode), NodeError> {
     if config.validator_mode == ValidatorRunMode::ProductionValidator || !config.simulated_mode {
-        if persistent_key.is_none() || config.data_dir.is_none() {
-            return Err(NodeError::MissingPersistentKeyManager);
+        if hsm_provider.is_none() {
+            return Err(NodeError::MissingHsmProvider);
         }
+        // Validate external HSM configuration before refusing unproven consensus
+        let _hsm = ExternalHsmKeyManager::connect(hsm_provider.expect("checked is_none above"))
+            .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?;
         return Err(NodeError::ConsensusNotProductionReady);
     }
 
@@ -75,21 +100,30 @@ pub fn bootstrap_node(
     let store =
         AtomicFileStorage::open(&store_path).map_err(|e| NodeError::StorageError(e.to_string()))?;
 
-    let validator = match config.validator_mode {
+    let key_manager: Box<dyn KeyManager> = match config.validator_mode {
         ValidatorRunMode::PersistentDevnet => {
-            let kp = persistent_key.ok_or(NodeError::MissingPersistentKeyManager)?;
-            ValidatorNode::from_keypair_and_store(config.chain_id.clone(), kp, &store)
-                .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?
+            if let Some(key_path) = &config.key_file {
+                let km = FileKeyManager::load_or_create(key_path)
+                    .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?;
+                Box::new(km)
+            } else if let Some(kp) = persistent_key {
+                Box::new(EphemeralKeyManager::from_keypair(kp))
+            } else {
+                return Err(NodeError::MissingPersistentKeyManager);
+            }
         }
         ValidatorRunMode::DevEphemeral => {
             let kp = persistent_key.unwrap_or_else(KeyPair::generate);
-            ValidatorNode::from_keypair_and_store(config.chain_id.clone(), kp, &store)
-                .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?
+            Box::new(EphemeralKeyManager::from_keypair(kp))
         }
         ValidatorRunMode::ProductionValidator => {
             return Err(NodeError::ConsensusNotProductionReady);
         }
     };
+
+    let validator =
+        ValidatorNode::from_key_manager_and_store(config.chain_id.clone(), key_manager, &store)
+            .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?;
 
     Ok((store, validator))
 }
@@ -177,8 +211,10 @@ pub enum NodeError {
     InvalidGenesis(String),
     #[error("persistent data_dir must be configured")]
     MissingDataDir,
-    #[error("production or persistent validator mode requires an external persistent key manager")]
+    #[error("persistent devnet mode requires a key_file path or external key manager")]
     MissingPersistentKeyManager,
+    #[error("production validator mode requires an external HSM/KMS key provider")]
+    MissingHsmProvider,
     #[error(
         "refusing production validator mode: consensus is RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE"
     )]

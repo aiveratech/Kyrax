@@ -1,0 +1,44 @@
+[package]
+name = "kyrax-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bincode = "1.3"
+kyrax-cryptography = { path = "../crates/kyrax-cryptography" }
+kyrax-consensus = { path = "../crates/kyrax-consensus" }
+kyrax-network = { path = "../crates/kyrax-network" }
+kyrax-types = { path = "../crates/kyrax-types" }
+
+[[bin]]
+name = "fuzz_signature"
+path = "fuzz_targets/fuzz_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vote_deserialize"
+path = "fuzz_targets/fuzz_vote_deserialize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_qc_verify"
+path = "fuzz_targets/fuzz_qc_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_frame_header"
+path = "fuzz_targets/fuzz_frame_header.rs"
+test = false
+doc = false
+bench = false

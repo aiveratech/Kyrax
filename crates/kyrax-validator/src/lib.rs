@@ -1,12 +1,20 @@
 //! # kyrax-validator
 //!
-//! Validator lifecycle and duty orchestration boundary.
+//! Validator lifecycle, pluggable key management (`KeyManager`), and duty orchestration boundary.
 //! Enforces strict isolation of signing keys: keys are never logged or exposed over RPC.
 //! All consensus votes are signed with domain separation and bound to `(chain_id, height,
 //! round, phase, block_hash)` to prevent cross-chain and cross-phase replay attacks.
 //!
 //! Phase C hardening adds `write-before-sign` persistence helpers for `SigningWatermark`
-//! using `StorageBackend` (`StorageNamespace::ValidatorState`).
+//! tied directly to `KeyManager` (`FileKeyManager` for local devnet, `ExternalHsmKeyManager`
+//! for production HSM/KMS integration).
+
+pub mod key_manager;
+
+pub use key_manager::{
+    EphemeralKeyManager, ExternalHsmKeyManager, FileKeyManager, HsmConfig, HsmProvider,
+    KeyBackendKind, KeyManager,
+};
 
 use kyrax_consensus::{ConsensusVote, SignedConsensusVote, VotePhase};
 use kyrax_cryptography::KeyPair;
@@ -86,10 +94,11 @@ impl SigningWatermark {
     }
 }
 
-/// Local validator signing shell bound to a specific `ChainId`.
+/// Local validator signing shell bound to a `ChainId`, pluggable `KeyManager`,
+/// and durable `SigningWatermark`.
 pub struct ValidatorNode {
     chain_id: ChainId,
-    keypair: KeyPair,
+    key_manager: Box<dyn KeyManager>,
     pub status: ValidatorStatus,
     watermark: SigningWatermark,
 }
@@ -98,33 +107,50 @@ impl ValidatorNode {
     pub fn new_ephemeral(chain_id: ChainId) -> Self {
         Self {
             chain_id,
-            keypair: KeyPair::generate(),
+            key_manager: Box::new(EphemeralKeyManager::generate()),
             status: ValidatorStatus::ResearchStandby,
             watermark: SigningWatermark::default(),
         }
     }
 
-    /// Restores validator identity with durable high-watermark state from storage.
-    pub fn from_keypair_and_store(
+    /// Restores validator identity with a pluggable `KeyManager` and durable watermark.
+    pub fn from_key_manager_and_store(
         chain_id: ChainId,
-        keypair: KeyPair,
+        key_manager: Box<dyn KeyManager>,
         store: &dyn StorageBackend,
     ) -> Result<Self, ValidatorError> {
         let watermark = SigningWatermark::load_from_store(store)?;
         Ok(Self {
             chain_id,
-            keypair,
+            key_manager,
             status: ValidatorStatus::ResearchStandby,
             watermark,
         })
     }
 
+    /// Convenience constructor wrapping an explicit `KeyPair` into `EphemeralKeyManager`.
+    pub fn from_keypair_and_store(
+        chain_id: ChainId,
+        keypair: KeyPair,
+        store: &dyn StorageBackend,
+    ) -> Result<Self, ValidatorError> {
+        Self::from_key_manager_and_store(
+            chain_id,
+            Box::new(EphemeralKeyManager::from_keypair(keypair)),
+            store,
+        )
+    }
+
     pub fn address(&self) -> Address {
-        self.keypair.public_key().derive_address()
+        self.key_manager.address()
     }
 
     pub fn chain_id(&self) -> &ChainId {
         &self.chain_id
+    }
+
+    pub fn key_backend_kind(&self) -> KeyBackendKind {
+        self.key_manager.backend_kind()
     }
 
     pub fn watermark(&self) -> SigningWatermark {
@@ -135,6 +161,36 @@ impl ValidatorNode {
     pub fn restore_watermark(&mut self, store: &dyn StorageBackend) -> Result<(), ValidatorError> {
         self.watermark = SigningWatermark::load_from_store(store)?;
         Ok(())
+    }
+
+    fn build_and_sign_vote(
+        &self,
+        height: BlockHeight,
+        round: Round,
+        phase: VotePhase,
+        block_hash: Hash256,
+    ) -> Result<SignedConsensusVote, ValidatorError> {
+        let vote = ConsensusVote {
+            chain_id: self.chain_id.clone(),
+            height,
+            round,
+            phase,
+            block_hash,
+            voter: self.key_manager.address(),
+        };
+        let digest = vote
+            .signing_digest()
+            .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        let signature = self.key_manager.sign_digest(digest.as_bytes())?;
+        let signed = SignedConsensusVote {
+            vote,
+            voter_public_key: self.key_manager.public_key(),
+            signature,
+        };
+        signed
+            .verify(&self.chain_id)
+            .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        Ok(signed)
     }
 
     /// Safely signs a domain-separated, context-bound `SignedConsensusVote` using
@@ -148,23 +204,14 @@ impl ValidatorNode {
     ) -> Result<SignedConsensusVote, ValidatorError> {
         let mut candidate = self.watermark;
         candidate.check_and_advance(height, round, phase, block_hash)?;
-        let vote = ConsensusVote {
-            chain_id: self.chain_id.clone(),
-            height,
-            round,
-            phase,
-            block_hash,
-            voter: self.address(),
-        };
-        let signed = SignedConsensusVote::sign_with(vote, &self.keypair)
-            .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        let signed = self.build_and_sign_vote(height, round, phase, block_hash)?;
         self.watermark = candidate;
         Ok(signed)
     }
 
     /// Enforces strict **write-before-sign** durability:
     /// advances a staged watermark, persists it to `store`, and ONLY AFTER successful
-    /// durability commit updates in-memory state and produces the Ed25519 signature.
+    /// durability commit asks `KeyManager` to sign and updates in-memory watermark.
     pub fn safe_sign_vote_persistent(
         &mut self,
         store: &mut dyn StorageBackend,
@@ -175,18 +222,8 @@ impl ValidatorNode {
     ) -> Result<SignedConsensusVote, ValidatorError> {
         let mut candidate = self.watermark;
         candidate.check_and_advance(height, round, phase, block_hash)?;
-        // Fail closed before signing if durable persistence fails
         candidate.save_to_store(store)?;
-        let vote = ConsensusVote {
-            chain_id: self.chain_id.clone(),
-            height,
-            round,
-            phase,
-            block_hash,
-            voter: self.address(),
-        };
-        let signed = SignedConsensusVote::sign_with(vote, &self.keypair)
-            .map_err(|e| ValidatorError::SigningError(e.to_string()))?;
+        let signed = self.build_and_sign_vote(height, round, phase, block_hash)?;
         self.watermark = candidate;
         Ok(signed)
     }
@@ -204,6 +241,14 @@ pub enum ValidatorError {
     SigningError(String),
     #[error("durable watermark persistence failed: {0}")]
     PersistenceError(String),
+    #[error("key manager I/O or operational error: {0}")]
+    KeyManagerError(String),
+    #[error("key file permissions are insecure ({0:#o}); expected 0o600")]
+    InsecureKeyPermissions(u32),
+    #[error("validator key file failed magic or SHA-256 integrity verification")]
+    KeyFileCorrupted,
+    #[error("external HSM/KMS signer is not properly configured")]
+    HsmNotConfigured,
 }
 
 #[cfg(test)]
@@ -269,65 +314,65 @@ mod tests {
     }
 
     #[test]
-    fn persistent_watermark_survives_restart_and_blocks_double_sign() {
+    fn persistent_file_key_and_watermark_survive_restart_and_block_double_sign() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("kyrax_val_wm_{nanos}.stg"));
+        let dir = std::env::temp_dir().join(format!("kyrax_val_persist_{nanos}"));
+        let store_path = dir.join("node.stg");
+        let key_path = dir.join("validator.key");
         let chain_id = test_chain_id();
         let h1 = Hash256::from_bytes([0x11; 32]);
         let h2 = Hash256::from_bytes([0x22; 32]);
 
-        // Initial session signs Prepare(10, 1, h1) persistently
-        {
-            let mut store = AtomicFileStorage::open(&path).unwrap();
-            let mut node = ValidatorNode::from_keypair_and_store(
-                chain_id.clone(),
-                KeyPair::generate(),
-                &store,
-            )
-            .unwrap();
+        let first_addr = {
+            let mut store = AtomicFileStorage::open(&store_path).unwrap();
+            let km = FileKeyManager::load_or_create(&key_path).unwrap();
+            let mut node =
+                ValidatorNode::from_key_manager_and_store(chain_id.clone(), Box::new(km), &store)
+                    .unwrap();
+            let addr = node.address();
             let signed = node
                 .safe_sign_vote_persistent(&mut store, 10, 1, VotePhase::Prepare, h1)
                 .unwrap();
             assert!(signed.verify(&chain_id).is_ok());
-        }
+            addr
+        };
 
-        // Simulated restart with reopened storage MUST restore watermark and block conflicts
         {
-            let mut reopened = AtomicFileStorage::open(&path).unwrap();
-            let mut restarted = ValidatorNode::from_keypair_and_store(
+            let mut reopened = AtomicFileStorage::open(&store_path).unwrap();
+            let km = FileKeyManager::load(&key_path).unwrap();
+            let mut restarted = ValidatorNode::from_key_manager_and_store(
                 chain_id.clone(),
-                KeyPair::generate(),
+                Box::new(km),
                 &reopened,
             )
             .unwrap();
+            assert_eq!(restarted.address(), first_addr);
+            assert_eq!(restarted.key_backend_kind(), KeyBackendKind::DevnetFile);
             assert_eq!(restarted.watermark().last_height, 10);
             assert_eq!(restarted.watermark().last_round, 1);
             assert_eq!(restarted.watermark().last_phase, Some(VotePhase::Prepare));
 
-            // Double-signing conflicting hash blocked after restart
             assert_eq!(
                 restarted
                     .safe_sign_vote_persistent(&mut reopened, 10, 1, VotePhase::PreCommit, h2)
                     .err(),
                 Some(ValidatorError::DoubleSignPrevented)
             );
-            // Rollback to lower round blocked after restart
             assert_eq!(
                 restarted
                     .safe_sign_vote_persistent(&mut reopened, 10, 0, VotePhase::Prepare, h1)
                     .err(),
                 Some(ValidatorError::RollbackAttempt)
             );
-            // Advancing phase for same hash succeeds after restart
             assert!(restarted
                 .safe_sign_vote_persistent(&mut reopened, 10, 1, VotePhase::PreCommit, h1)
                 .is_ok());
         }
 
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

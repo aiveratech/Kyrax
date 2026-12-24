@@ -8,7 +8,11 @@ description = "P2P networking interfaces, peer rate limiting, and message envelo
 [dependencies]
 kyrax-types.workspace = true
 kyrax-consensus.workspace = true
+bincode.workspace = true
 serde.workspace = true
+sha2.workspace = true
+snow.workspace = true
+tokio.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

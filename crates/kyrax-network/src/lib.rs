@@ -1,10 +1,18 @@
 //! # kyrax-network
 //!
-//! Transport-agnostic P2P protocol interfaces, consensus message envelopes, peer rate limiting,
-//! and bounded out-of-order consensus message buffering.
+//! P2P protocol interfaces, consensus message envelopes, peer rate limiting, bounded
+//! out-of-order consensus message buffering, and concrete TCP + Noise XX
+//! (`Noise_XX_25519_ChaChaPoly_SHA256`) encrypted transport (`transport` module).
 //!
-//! NOTE: Concrete TCP/QUIC socket transport, encrypted handshake (Noise/TLS), and Kademlia
-//! peer discovery remain planned for live multi-host testnet deployment.
+//! NOTE: Kademlia peer discovery, NAT traversal, and live multi-host WAN testing remain open.
+
+pub mod transport;
+
+pub use transport::{
+    decode_frame_header, derive_peer_id, dial_noise_tcp, generate_noise_static_keypair,
+    NoiseTcpConnection, NoiseTcpListener, ReplayCache, TransportConfig, NOISE_PATTERN,
+    PROTOCOL_VERSION,
+};
 
 use kyrax_consensus::{QuorumCertificate, QuorumModel, SignedConsensusVote};
 use kyrax_types::{BlockHeight, ChainId, Hash256, Round};
@@ -245,6 +253,22 @@ pub enum NetworkError {
     InvalidConsensusMessage,
     #[error("consensus vote sender is not an active validator")]
     UnauthorizedValidator,
+    #[error("transport I/O error: {0}")]
+    Io(String),
+    #[error("Noise protocol error: {0}")]
+    Noise(String),
+    #[error("network operation timed out")]
+    Timeout,
+    #[error("peer rejected: protocol version mismatch")]
+    ProtocolVersionMismatch,
+    #[error("duplicate replayed frame rejected")]
+    ReplayDetected,
+    #[error("peer connection closed")]
+    ConnectionClosed,
+    #[error("frame serialization or framing error: {0}")]
+    Serialization(String),
+    #[error("peer authentication failed")]
+    PeerAuthFailed,
 }
 
 #[cfg(test)]

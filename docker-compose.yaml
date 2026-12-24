@@ -1,6 +1,6 @@
-# KYRAX Local Devnet Compose Topology (Phase 1 Foundation Template)
-# Spins up 3 isolated validator node containers for Phase 5 multi-node testing
-# plus the Institutional Developer Portal / Explorer web container.
+# KYRAX Local Devnet Compose Topology (Phase C/D Testnet Prep Template)
+# Spins up 4 isolated validator node containers with dedicated persistent volumes
+# and separate validator keystores, plus the Developer Portal (SIMULATED data only).
 # No real keys or production economic assets should ever be mounted here.
 
 services:
@@ -13,12 +13,20 @@ services:
     environment:
       - KYRAX_NODE_ID=val-1
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_VALIDATOR_MODE=persistent-devnet
+      - KYRAX_DATA_DIR=/data
+      - KYRAX_KEY_FILE=/data/validator.key
       - KYRAX_P2P_BIND=0.0.0.0:26656
       - KYRAX_RPC_BIND=0.0.0.0:26657
+      - KYRAX_METRICS_BIND=0.0.0.0:9100
+      - KYRAX_SERVE_METRICS=1
       - KYRAX_LOG_LEVEL=info
+    volumes:
+      - val-1-data:/data
     ports:
       - "26656:26656"
       - "26657:26657"
+      - "9101:9100"
     networks:
       - kyrax-devnet
 
@@ -31,12 +39,20 @@ services:
     environment:
       - KYRAX_NODE_ID=val-2
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_VALIDATOR_MODE=persistent-devnet
+      - KYRAX_DATA_DIR=/data
+      - KYRAX_KEY_FILE=/data/validator.key
       - KYRAX_P2P_BIND=0.0.0.0:26656
       - KYRAX_RPC_BIND=0.0.0.0:26657
+      - KYRAX_METRICS_BIND=0.0.0.0:9100
+      - KYRAX_SERVE_METRICS=1
       - KYRAX_BOOTSTRAP_PEERS=kyrax-validator-1:26656
+    volumes:
+      - val-2-data:/data
     ports:
       - "26666:26656"
       - "26667:26657"
+      - "9102:9100"
     depends_on:
       - kyrax-validator-1
     networks:
@@ -51,12 +67,20 @@ services:
     environment:
       - KYRAX_NODE_ID=val-3
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_VALIDATOR_MODE=persistent-devnet
+      - KYRAX_DATA_DIR=/data
+      - KYRAX_KEY_FILE=/data/validator.key
       - KYRAX_P2P_BIND=0.0.0.0:26656
       - KYRAX_RPC_BIND=0.0.0.0:26657
+      - KYRAX_METRICS_BIND=0.0.0.0:9100
+      - KYRAX_SERVE_METRICS=1
       - KYRAX_BOOTSTRAP_PEERS=kyrax-validator-1:26656
+    volumes:
+      - val-3-data:/data
     ports:
       - "26676:26656"
       - "26677:26657"
+      - "9103:9100"
     depends_on:
       - kyrax-validator-1
     networks:
@@ -71,12 +95,20 @@ services:
     environment:
       - KYRAX_NODE_ID=val-4
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_VALIDATOR_MODE=persistent-devnet
+      - KYRAX_DATA_DIR=/data
+      - KYRAX_KEY_FILE=/data/validator.key
       - KYRAX_P2P_BIND=0.0.0.0:26656
       - KYRAX_RPC_BIND=0.0.0.0:26657
+      - KYRAX_METRICS_BIND=0.0.0.0:9100
+      - KYRAX_SERVE_METRICS=1
       - KYRAX_BOOTSTRAP_PEERS=kyrax-validator-1:26656
+    volumes:
+      - val-4-data:/data
     ports:
       - "26686:26656"
       - "26687:26657"
+      - "9104:9100"
     depends_on:
       - kyrax-validator-1
     networks:
@@ -88,7 +120,7 @@ services:
     working_dir: /app
     volumes:
       - .:/app
-    command: sh -c "npm install && npm run build && npm run start"
+    command: sh -c "npm ci && npm run build && npm run start"
     environment:
       - PORT=3000
       - KYRAX_NETWORK_MODE=simulated-devnet
@@ -96,6 +128,12 @@ services:
       - "3000:3000"
     networks:
       - kyrax-devnet
+
+volumes:
+  val-1-data:
+  val-2-data:
+  val-3-data:
+  val-4-data:
 
 networks:
   kyrax-devnet:
