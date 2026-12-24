@@ -46,7 +46,7 @@ pub fn compute_merkle_root(leaves: &[Hash256]) -> Hash256 {
     let mut level: Vec<Hash256> = leaves.iter().map(hash_leaf).collect();
 
     while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let right = if pair.len() == 2 { pair[1] } else { pair[0] };
             next.push(hash_node(&pair[0], &right));
@@ -79,7 +79,7 @@ pub fn generate_merkle_proof(leaves: &[Hash256], leaf_index: usize) -> Option<Me
             is_left_sibling: is_right,
         });
 
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let right = if pair.len() == 2 { pair[1] } else { pair[0] };
             next.push(hash_node(&pair[0], &right));

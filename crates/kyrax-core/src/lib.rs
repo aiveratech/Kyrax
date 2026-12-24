@@ -136,6 +136,8 @@ mod tests {
             state_root: Hash256::ZERO,
             proposer: Address::default(),
         };
-        assert_eq!(header.hash().unwrap(), header.hash().unwrap());
+        let first = header.hash().unwrap();
+        let second = header.hash().unwrap();
+        assert_eq!(first, second);
     }
 }

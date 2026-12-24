@@ -1,8 +1,8 @@
 //! # kyrax-execution
 //!
 //! Deterministic state transition execution.
-//! Identical valid input sets MUST produce bit-for-bit identical output state roots across all nodes.
-//! Smart contract VM compatibility (EVM vs WASM vs native) is intentionally deferred to a later research phase.
+//! Identical valid input sets MUST produce bit-for-bit identical output state roots across nodes.
+//! Smart contract VM compatibility (EVM vs WASM vs native) is deferred to a later research phase.
 
 use kyrax_core::SignedTransaction;
 use kyrax_cryptography::sha256_domain;
@@ -54,10 +54,12 @@ impl DeterministicState {
         tx.verify_signature_and_sender()
             .map_err(|e| ExecutionError::InvalidTransaction(e.to_string()))?;
 
-        if let Some(expected_chain) = &self.chain_id {
-            if &tx.payload.chain_id != expected_chain {
-                return Err(ExecutionError::ChainIdMismatch);
-            }
+        if self
+            .chain_id
+            .as_ref()
+            .is_some_and(|expected_chain| &tx.payload.chain_id != expected_chain)
+        {
+            return Err(ExecutionError::ChainIdMismatch);
         }
 
         let sender_entry = self.accounts.entry(tx.payload.sender).or_default();
@@ -213,8 +215,15 @@ mod tests {
         let alice_addr = alice.public_key().derive_address();
         let bob_addr = bob.public_key().derive_address();
 
-        let mut state = DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
-        state.accounts.insert(alice_addr, AccountState { balance: 1000, nonce: 0 });
+        let mut state =
+            DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
+        state.accounts.insert(
+            alice_addr,
+            AccountState {
+                balance: 1000,
+                nonce: 0,
+            },
+        );
 
         let tx = make_signed_tx(&alice, bob_addr, 250, 5, 0);
         assert!(state.apply_transaction(&tx).is_ok());
@@ -222,7 +231,10 @@ mod tests {
         // Replaying the same transaction MUST fail on nonce mismatch
         assert_eq!(
             state.apply_transaction(&tx).unwrap_err(),
-            ExecutionError::InvalidNonce { expected: 1, actual: 0 }
+            ExecutionError::InvalidNonce {
+                expected: 1,
+                actual: 0
+            }
         );
         assert_eq!(state.accounts.get(&alice_addr).unwrap().balance, 745);
         assert_eq!(state.accounts.get(&bob_addr).unwrap().balance, 250);
@@ -232,8 +244,15 @@ mod tests {
     fn self_transfer_charges_only_fee_and_increments_nonce() {
         let alice = KeyPair::generate();
         let addr = alice.public_key().derive_address();
-        let mut state = DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
-        state.accounts.insert(addr, AccountState { balance: 500, nonce: 0 });
+        let mut state =
+            DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
+        state.accounts.insert(
+            addr,
+            AccountState {
+                balance: 500,
+                nonce: 0,
+            },
+        );
 
         let tx = make_signed_tx(&alice, addr, 200, 7, 0);
         assert!(state.apply_transaction(&tx).is_ok());
@@ -247,12 +266,36 @@ mod tests {
         let b = KeyPair::generate().public_key().derive_address();
 
         let mut s1 = DeterministicState::default();
-        s1.accounts.insert(a, AccountState { balance: 100, nonce: 1 });
-        s1.accounts.insert(b, AccountState { balance: 200, nonce: 2 });
+        s1.accounts.insert(
+            a,
+            AccountState {
+                balance: 100,
+                nonce: 1,
+            },
+        );
+        s1.accounts.insert(
+            b,
+            AccountState {
+                balance: 200,
+                nonce: 2,
+            },
+        );
 
         let mut s2 = DeterministicState::default();
-        s2.accounts.insert(b, AccountState { balance: 200, nonce: 2 });
-        s2.accounts.insert(a, AccountState { balance: 100, nonce: 1 });
+        s2.accounts.insert(
+            b,
+            AccountState {
+                balance: 200,
+                nonce: 2,
+            },
+        );
+        s2.accounts.insert(
+            a,
+            AccountState {
+                balance: 100,
+                nonce: 1,
+            },
+        );
 
         assert_eq!(s1.state_root(), s2.state_root());
     }
@@ -264,8 +307,15 @@ mod tests {
         let alice_addr = alice.public_key().derive_address();
         let bob_addr = bob.public_key().derive_address();
 
-        let mut state = DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
-        state.accounts.insert(alice_addr, AccountState { balance: 100, nonce: 0 });
+        let mut state =
+            DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
+        state.accounts.insert(
+            alice_addr,
+            AccountState {
+                balance: 100,
+                nonce: 0,
+            },
+        );
 
         let valid = make_signed_tx(&alice, bob_addr, 40, 2, 0);
         let too_expensive = make_signed_tx(&alice, bob_addr, 999, 1, 1);

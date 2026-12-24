@@ -7,7 +7,7 @@
 //! Phase 2 additions:
 //! - `EquivocationEvidence` capturing provable double-voting conflicts
 //! - `ConsensusRoundState` modeling the locked-block rule across Prepare/PreCommit/Commit
-//! - Deterministic round-robin proposer selection baseline (to be compared against VRF in later research)
+//! - Deterministic round-robin proposer selection baseline (compared with VRF in future research)
 
 use kyrax_types::{Address, BlockHeight, Hash256, Round};
 use serde::{Deserialize, Serialize};
@@ -107,7 +107,7 @@ impl QuorumModel {
             .unwrap_or(0)
     }
 
-    /// Detects double-signing equivocation: same voter, same height/round/phase, distinct block hashes.
+    /// Detects double-signing equivocation for the same `(height, round, phase)` with two hashes.
     pub fn detect_equivocation(a: &ConsensusVote, b: &ConsensusVote) -> bool {
         a.voter == b.voter
             && a.height == b.height
@@ -167,13 +167,13 @@ impl ConsensusRoundState {
             return Ok(()); // Idempotent duplicate
         }
 
-        // Locked-block rule: once locked during Prepare quorum, reject PreCommit/Commit for another hash
-        if vote.phase != VotePhase::Prepare {
-            if let Some(locked) = self.locked_hash {
-                if vote.block_hash != locked {
-                    return Err(ConsensusError::LockedBlockViolation);
-                }
-            }
+        // Locked-block rule: after Prepare quorum, reject PreCommit/Commit for any other hash
+        if vote.phase != VotePhase::Prepare
+            && self
+                .locked_hash
+                .is_some_and(|locked| vote.block_hash != locked)
+        {
+            return Err(ConsensusError::LockedBlockViolation);
         }
 
         let target_hash = vote.block_hash;
@@ -193,10 +193,11 @@ impl ConsensusRoundState {
                     // Ready for Commit phase
                 }
                 VotePhase::Commit => {
-                    if let Some(prev) = self.finalized_hash {
-                        if prev != target_hash {
-                            return Err(ConsensusError::SafetyInvariantViolation);
-                        }
+                    if self
+                        .finalized_hash
+                        .is_some_and(|prev| prev != target_hash)
+                    {
+                        return Err(ConsensusError::SafetyInvariantViolation);
                     }
                     self.finalized_hash = Some(target_hash);
                 }

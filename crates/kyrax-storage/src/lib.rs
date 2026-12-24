@@ -35,7 +35,7 @@ pub enum BatchOp {
     },
 }
 
-/// Trait implemented by persistent KV engines (e.g. RocksDB/redb benchmarked in Phase 3) and test doubles.
+/// Trait implemented by persistent KV engines (RocksDB/redb evaluated in Phase 3) and test doubles.
 pub trait StorageBackend: Send + Sync {
     fn get(&self, ns: StorageNamespace, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError>;
     fn apply_batch(&mut self, ops: Vec<BatchOp>) -> Result<(), StorageError>;

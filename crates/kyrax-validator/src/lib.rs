@@ -1,7 +1,7 @@
 //! # kyrax-validator
 //!
 //! Validator lifecycle and duty orchestration boundary.
-//! Enforces strict isolation of signing keys: keys are never serialized to logs or exposed over RPC.
+//! Enforces strict isolation of signing keys: keys are never logged or exposed over RPC.
 
 use kyrax_cryptography::KeyPair;
 use kyrax_types::{Address, BlockHeight, Hash256, Round};
@@ -31,17 +31,16 @@ impl SigningWatermark {
         round: Round,
         block_hash: Hash256,
     ) -> Result<(), ValidatorError> {
-        if height < self.last_height
-            || (height == self.last_height && round < self.last_round)
-        {
+        if height < self.last_height || (height == self.last_height && round < self.last_round) {
             return Err(ValidatorError::RollbackAttempt);
         }
-        if height == self.last_height && round == self.last_round {
-            if let Some(prev) = self.last_signed_hash {
-                if prev != block_hash {
-                    return Err(ValidatorError::DoubleSignPrevented);
-                }
-            }
+        if height == self.last_height
+            && round == self.last_round
+            && self
+                .last_signed_hash
+                .is_some_and(|prev| prev != block_hash)
+        {
+            return Err(ValidatorError::DoubleSignPrevented);
         }
         self.last_height = height;
         self.last_round = round;

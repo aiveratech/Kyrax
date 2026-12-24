@@ -46,6 +46,7 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
+          cache-dependency-path: package-lock.json
 
       - name: Validate devnet genesis JSON and shell scripts
         run: |
