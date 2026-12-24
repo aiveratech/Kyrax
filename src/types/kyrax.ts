@@ -18,6 +18,8 @@ export interface NetworkOverview {
   activeValidators: number;
   totalValidators: number;
   networkHealthLabel: string;
+  networkMode?: string;
+  connectionState?: 'SIMULATED_NO_LIVE_NODE';
   peerCountSimulated: number;
   pendingTransactions: number;
   finalizedHeight: number;

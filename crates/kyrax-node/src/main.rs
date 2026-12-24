@@ -4,7 +4,17 @@ use kyrax_node::{
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use tracing::{error, info};
+use tracing::{error, info, Level};
+
+fn parse_tracing_level(level: &str) -> Level {
+    match level {
+        "trace" => Level::TRACE,
+        "debug" => Level::DEBUG,
+        "warn" => Level::WARN,
+        "error" => Level::ERROR,
+        _ => Level::INFO,
+    }
+}
 
 fn serve_metrics_http(bind: &str, payload: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind)?;
@@ -25,11 +35,35 @@ fn serve_metrics_http(bind: &str, payload: &str) -> std::io::Result<()> {
 }
 
 fn main() {
-    tracing_subscriber::fmt::init();
-
     let node_id = std::env::var("KYRAX_NODE_ID").unwrap_or_else(|_| "kyrax-dev-node-1".to_string());
     let mut config = NodeConfig::local_devnet_default(node_id)
         .expect("default local devnet configuration must be valid");
+
+    let env_network = std::env::var("KYRAX_NETWORK").ok();
+    let env_chain_id = std::env::var("KYRAX_CHAIN_ID").ok();
+    let env_p2p_bind = std::env::var("KYRAX_P2P_BIND").ok();
+    let env_rpc_bind = std::env::var("KYRAX_RPC_BIND").ok();
+    let env_log_level = std::env::var("KYRAX_LOG_LEVEL").ok();
+    let env_bootstrap_peers = std::env::var("KYRAX_BOOTSTRAP_PEERS").ok();
+
+    if let Err(err) = config.apply_env_overrides(
+        env_network.as_deref(),
+        env_chain_id.as_deref(),
+        env_p2p_bind.as_deref(),
+        env_rpc_bind.as_deref(),
+        env_log_level.as_deref(),
+        env_bootstrap_peers.as_deref(),
+    ) {
+        eprintln!(
+            "KYRAX config validation failed (fail-closed): {err} [status={}]",
+            config.consensus_status()
+        );
+        std::process::exit(1);
+    }
+
+    tracing_subscriber::fmt()
+        .with_max_level(parse_tracing_level(&config.log_level))
+        .init();
 
     if let Ok(dir) = std::env::var("KYRAX_DATA_DIR") {
         config.data_dir = Some(PathBuf::from(dir));
@@ -80,7 +114,12 @@ fn main() {
 
     info!(
         node_id = %config.node_id,
+        network = %config.network,
         chain_id = %config.chain_id.as_str(),
+        p2p_bind = %config.p2p_bind,
+        rpc_bind = %config.rpc_bind,
+        log_level = %config.log_level,
+        bootstrap_peer_count = config.bootstrap_peers.len(),
         validator_address = %validator.address(),
         validator_mode = ?config.validator_mode,
         key_backend = ?validator.key_backend_kind(),

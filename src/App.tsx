@@ -203,15 +203,20 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void loadAllData()}
-            disabled={refreshing}
-            className="inline-flex items-center gap-2 rounded-lg border border-[#2B4675] bg-[#0A1428] px-3.5 py-2 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#3B82FF] hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            Verileri Yenile
-          </button>
+          <div className="flex items-center gap-4 shrink-0">
+            <span className="hidden sm:inline font-mono text-xs text-amber-300 whitespace-nowrap">
+              SIMULATED · Canlı Node Yok
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadAllData()}
+              disabled={refreshing}
+              className="inline-flex items-center gap-2 rounded-lg border border-[#2B4675] bg-[#0A1428] px-3.5 py-2 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#3B82FF] hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              Verileri Yenile
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 px-4 py-6 md:px-8 md:py-8 max-w-[1440px] w-full mx-auto">
@@ -253,8 +258,8 @@ export default function App() {
 
         <footer className="border-t border-[#1C3156] px-4 py-5 text-xs text-[#64748B] md:px-8">
           <div className="mx-auto flex max-w-[1440px] flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <span>KYRAX Layer 1 — Phase 1 Foundation · Tüm explorer ve ağ metrikleri SIMÜLASYON verisidir.</span>
-            <span>Bağımsız açık mimari · Apache-2.0 önerilir</span>
+            <span>KYRAX Layer 1 — RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE · Canlı Node Bağlı Değil · Tüm portal verileri SIMULATED moddadır.</span>
+            <span>Yerel devnet profili · Mainnet değildir</span>
           </div>
         </footer>
       </div>

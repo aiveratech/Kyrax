@@ -98,12 +98,12 @@ export function DevnetMonitorView() {
     <div className="space-y-6">
       <div className="flex flex-col gap-4 border-b border-[#1C3156] pb-5 md:flex-row md:items-end md:justify-between">
         <div>
-          <div className="text-xs font-medium text-[#67E8F9]">
-            Phase 5 · SIMÜLASYON TOPOLOJİSİ (Docker bu önizlemede kurulu değil)
+          <div className="text-xs font-medium text-amber-300">
+            SIMULATED · Canlı Node / Docker Bağlı Değil (LIVE değildir)
           </div>
-          <h1 className="mt-1 text-2xl font-bold text-white">Yerel Devnet (4 Doğrulayıcı)</h1>
+          <h1 className="mt-1 text-2xl font-bold text-white">Yerel Devnet (4 Doğrulayıcı — Simülasyon Görünümü)</h1>
           <p className="mt-1 text-sm text-[#94A3B8]">
-            BFT <span className="font-mono text-[#CBD5E1]">n=4, f_max=1, Q={quorum}</span> yapısında düğüm kaybı, blok üretimi ve yeniden senkronizasyonu test edin.
+            BFT <span className="font-mono text-[#CBD5E1]">n=4, f_max=1, Q={quorum}</span> yerel devnet şablonudur. Gerçek Noise XX TCP çoklu düğüm testleri Rust paketinde (<span className="font-mono text-[#CBD5E1]">four_node_devnet.rs</span>) yürütülür; bu ekran yalnızca simüle edilmiştir.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

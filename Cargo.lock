@@ -355,6 +355,7 @@ dependencies = [
 name = "kyrax-node"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "kyrax-consensus",
  "kyrax-core",
  "kyrax-cryptography",
@@ -366,6 +367,7 @@ dependencies = [
  "kyrax-validator",
  "serde",
  "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

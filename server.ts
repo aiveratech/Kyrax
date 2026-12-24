@@ -427,10 +427,12 @@ async function startServer() {
       activeValidators: VALIDATORS.filter((v) => v.status === 'Active (Simulated)').length,
       totalValidators: VALIDATORS.length,
       networkHealthLabel: 'Simülasyon Aktif (Canlı Ağ Yok)',
+      networkMode: process.env.KYRAX_NETWORK || 'local-devnet',
+      connectionState: 'SIMULATED_NO_LIVE_NODE',
       peerCountSimulated: 12,
       pendingTransactions: 7,
       finalizedHeight: TOP_HEIGHT - 1,
-      rustToolchainNote: 'Rust 1.80+ CI / Docker ile derlenir; bu önizleme ortamında kurulu değildir.',
+      rustToolchainNote: 'Rust 1.80+ CI / Docker ile derlenir; web portalı canlı Rust düğümüne bağlı değildir.',
     };
     res.json(envelope(overview));
   });

@@ -2,9 +2,11 @@
 //!
 //! Full node composition root assembling storage, execution, ledger, consensus, networking,
 //! metrics, and validator key management boundaries. Enforces fail-closed startup guards:
+//! - `KYRAX_NETWORK` only permits `local-devnet` or `simulated-devnet` while consensus remains
+//!   `RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE` (`mainnet` / `live` / `public-testnet` refused).
 //! - `PersistentDevnet` requires a `FileKeyManager` (`key_file`) or explicit `KeyPair`.
 //! - `ProductionValidator` refuses startup without an external `HsmProvider` AND refuses
-//!   production operation while consensus remains `RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE`.
+//!   production operation while consensus remains unproven.
 
 pub mod metrics;
 
@@ -20,11 +22,35 @@ use kyrax_validator::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use thiserror::Error;
 
 pub const DEFAULT_NODE_STORE_FILE: &str = "node_state.stg";
 pub const DEFAULT_VALIDATOR_KEY_FILE: &str = "validator.key";
+pub const DEFAULT_NETWORK_PROFILE: &str = "local-devnet";
+pub const DEFAULT_CHAIN_ID: &str = "kyrax-local-devnet-0";
+pub const DEFAULT_P2P_BIND: &str = "127.0.0.1:26656";
+pub const DEFAULT_RPC_BIND: &str = "127.0.0.1:26657";
+pub const DEFAULT_LOG_LEVEL: &str = "info";
+
+/// Non-secret node runtime configuration.
+/// Private keys must NEVER be stored in this config struct.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeConfig {
+    pub node_id: String,
+    pub network: String,
+    pub chain_id: ChainId,
+    pub p2p_bind: String,
+    pub rpc_bind: String,
+    pub log_level: String,
+    pub bootstrap_peers: Vec<String>,
+    pub metrics_bind: Option<String>,
+    pub data_dir: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+    pub validator_mode: ValidatorRunMode,
+    pub simulated_mode: bool,
+}
 
 /// Explicit validator operating mode preventing accidental ephemeral production usage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,35 +60,106 @@ pub enum ValidatorRunMode {
     ProductionValidator,
 }
 
-/// Non-secret node runtime configuration.
-/// Private keys must NEVER be stored in this config struct.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NodeConfig {
-    pub node_id: String,
-    pub chain_id: ChainId,
-    pub p2p_bind: String,
-    pub rpc_bind: String,
-    pub metrics_bind: Option<String>,
-    pub data_dir: Option<PathBuf>,
-    pub key_file: Option<PathBuf>,
-    pub validator_mode: ValidatorRunMode,
-    pub simulated_mode: bool,
-}
-
 impl NodeConfig {
     pub fn local_devnet_default(node_id: impl Into<String>) -> Result<Self, NodeError> {
         Ok(Self {
             node_id: node_id.into(),
-            chain_id: ChainId::new("kyrax-local-devnet-0")
+            network: DEFAULT_NETWORK_PROFILE.to_string(),
+            chain_id: ChainId::new(DEFAULT_CHAIN_ID)
                 .map_err(|e| NodeError::InvalidConfig(e.to_string()))?,
-            p2p_bind: "0.0.0.0:26656".to_string(),
-            rpc_bind: "127.0.0.1:26657".to_string(),
+            p2p_bind: DEFAULT_P2P_BIND.to_string(),
+            rpc_bind: DEFAULT_RPC_BIND.to_string(),
+            log_level: DEFAULT_LOG_LEVEL.to_string(),
+            bootstrap_peers: Vec::new(),
             metrics_bind: None,
             data_dir: Some(PathBuf::from("./kyrax-devnet-data")),
             key_file: None,
             validator_mode: ValidatorRunMode::DevEphemeral,
             simulated_mode: true,
         })
+    }
+
+    /// Validates `KYRAX_NETWORK`, `KYRAX_CHAIN_ID`, `KYRAX_P2P_BIND`, `KYRAX_RPC_BIND`,
+    /// `KYRAX_LOG_LEVEL`, and `KYRAX_BOOTSTRAP_PEERS` (fail-closed on live/mainnet or bad values).
+    pub fn apply_env_overrides(
+        &mut self,
+        network: Option<&str>,
+        chain_id: Option<&str>,
+        p2p_bind: Option<&str>,
+        rpc_bind: Option<&str>,
+        log_level: Option<&str>,
+        bootstrap_peers: Option<&str>,
+    ) -> Result<(), NodeError> {
+        if let Some(net) = network {
+            let trimmed = net.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "local-devnet" | "simulated-devnet" => {
+                    self.network = trimmed;
+                }
+                "mainnet" | "live" | "public-testnet" => {
+                    return Err(NodeError::ConsensusNotProductionReady);
+                }
+                other => {
+                    return Err(NodeError::InvalidConfig(format!(
+                        "unsupported KYRAX_NETWORK='{other}'; allowed: local-devnet, simulated-devnet"
+                    )));
+                }
+            }
+        }
+
+        if let Some(cid) = chain_id {
+            self.chain_id = ChainId::new(cid.trim())
+                .map_err(|e| NodeError::InvalidConfig(format!("invalid KYRAX_CHAIN_ID: {e}")))?;
+        }
+
+        if let Some(p2p) = p2p_bind {
+            let trimmed = p2p.trim();
+            trimmed.parse::<SocketAddr>().map_err(|e| {
+                NodeError::InvalidConfig(format!("invalid KYRAX_P2P_BIND='{trimmed}': {e}"))
+            })?;
+            self.p2p_bind = trimmed.to_string();
+        }
+
+        if let Some(rpc) = rpc_bind {
+            let trimmed = rpc.trim();
+            trimmed.parse::<SocketAddr>().map_err(|e| {
+                NodeError::InvalidConfig(format!("invalid KYRAX_RPC_BIND='{trimmed}': {e}"))
+            })?;
+            self.rpc_bind = trimmed.to_string();
+        }
+
+        if let Some(level) = log_level {
+            let trimmed = level.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "trace" | "debug" | "info" | "warn" | "error" => {
+                    self.log_level = trimmed;
+                }
+                other => {
+                    return Err(NodeError::InvalidConfig(format!(
+                        "invalid KYRAX_LOG_LEVEL='{other}'; expected trace|debug|info|warn|error"
+                    )));
+                }
+            }
+        }
+
+        if let Some(peers) = bootstrap_peers {
+            let parsed: Vec<String> = peers
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            for peer in &parsed {
+                if !peer.contains(':') || peer.starts_with(':') || peer.ends_with(':') {
+                    return Err(NodeError::InvalidConfig(format!(
+                        "invalid KYRAX_BOOTSTRAP_PEERS entry='{peer}'; expected host:port"
+                    )));
+                }
+            }
+            self.bootstrap_peers = parsed;
+        }
+
+        Ok(())
     }
 
     pub fn consensus_status(&self) -> &'static str {
@@ -246,12 +343,52 @@ mod tests {
     #[test]
     fn default_config_uses_devnet_and_marks_unproven_consensus() {
         let cfg = NodeConfig::local_devnet_default("val-1").unwrap();
+        assert_eq!(cfg.network, "local-devnet");
         assert_eq!(cfg.chain_id.as_str(), "kyrax-local-devnet-0");
+        assert_eq!(cfg.p2p_bind, "127.0.0.1:26656");
+        assert_eq!(cfg.rpc_bind, "127.0.0.1:26657");
+        assert_eq!(cfg.log_level, "info");
         assert!(cfg.simulated_mode);
         assert_eq!(
             cfg.consensus_status(),
             "RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE"
         );
+    }
+
+    #[test]
+    fn env_overrides_validate_formats_and_refuse_mainnet() {
+        let mut cfg = NodeConfig::local_devnet_default("val-1").unwrap();
+        cfg.apply_env_overrides(
+            Some("local-devnet"),
+            Some("kyrax-devnet-test-1"),
+            Some("127.0.0.1:27656"),
+            Some("127.0.0.1:27657"),
+            Some("debug"),
+            Some("127.0.0.1:26656, kyrax-validator-2:26656"),
+        )
+        .unwrap();
+        assert_eq!(cfg.chain_id.as_str(), "kyrax-devnet-test-1");
+        assert_eq!(cfg.p2p_bind, "127.0.0.1:27656");
+        assert_eq!(cfg.rpc_bind, "127.0.0.1:27657");
+        assert_eq!(cfg.log_level, "debug");
+        assert_eq!(cfg.bootstrap_peers.len(), 2);
+
+        assert_eq!(
+            cfg.apply_env_overrides(Some("mainnet"), None, None, None, None, None),
+            Err(NodeError::ConsensusNotProductionReady)
+        );
+        assert!(cfg
+            .apply_env_overrides(None, None, Some("not-a-socket"), None, None, None)
+            .is_err());
+        assert!(cfg
+            .apply_env_overrides(None, None, None, Some("99999"), None, None)
+            .is_err());
+        assert!(cfg
+            .apply_env_overrides(None, None, None, None, Some("verbose"), None)
+            .is_err());
+        assert!(cfg
+            .apply_env_overrides(None, None, None, None, None, Some("missing-port"))
+            .is_err());
     }
 
     #[test]
