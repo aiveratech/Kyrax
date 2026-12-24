@@ -26,7 +26,7 @@ use kyrax_validator::{ValidatorError, ValidatorNode};
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct DevnetNode {
@@ -44,7 +44,7 @@ struct DevnetNode {
 }
 
 impl DevnetNode {
-    async fn spawn(base_dir: &PathBuf, idx: usize, chain_id: &ChainId) -> Self {
+    async fn spawn(base_dir: &Path, idx: usize, chain_id: &ChainId) -> Self {
         let id = format!("val-{idx}");
         let data_dir = base_dir.join(&id);
         let key_file = data_dir.join("validator.key");
