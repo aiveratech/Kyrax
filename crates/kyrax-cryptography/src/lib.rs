@@ -51,8 +51,8 @@ impl PublicKey {
     }
 
     pub fn verify(&self, message: &[u8], signature: &DigitalSignature) -> Result<(), CryptoError> {
-        let verifying_key = VerifyingKey::from_bytes(&self.0)
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let verifying_key =
+            VerifyingKey::from_bytes(&self.0).map_err(|_| CryptoError::InvalidPublicKey)?;
         let sig = Signature::from_bytes(&signature.0);
         verifying_key
             .verify(message, &sig)

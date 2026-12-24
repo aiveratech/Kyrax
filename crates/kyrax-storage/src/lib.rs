@@ -40,11 +40,7 @@ pub trait StorageBackend: Send + Sync {
     fn get(&self, ns: StorageNamespace, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError>;
     fn apply_batch(&mut self, ops: Vec<BatchOp>) -> Result<(), StorageError>;
 
-    fn put_block_meta(
-        &mut self,
-        height: u64,
-        state_root: [u8; 32],
-    ) -> Result<(), StorageError> {
+    fn put_block_meta(&mut self, height: u64, state_root: [u8; 32]) -> Result<(), StorageError> {
         self.apply_batch(vec![
             BatchOp::Put {
                 namespace: StorageNamespace::Metadata,

@@ -8,5 +8,4 @@ description = "Validator node lifecycle, duty scheduling, and local signing boun
 [dependencies]
 kyrax-types.workspace = true
 kyrax-cryptography.workspace = true
-kyrax-consensus.workspace = true
 thiserror.workspace = true

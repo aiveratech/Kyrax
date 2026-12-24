@@ -54,7 +54,8 @@ pub struct EquivocationEvidence {
 
 /// Trait defining the future KYRAX original consensus engine interface.
 pub trait ConsensusEngine: Send + Sync {
-    fn select_proposer(&self, height: BlockHeight, round: Round) -> Result<Address, ConsensusError>;
+    fn select_proposer(&self, height: BlockHeight, round: Round)
+        -> Result<Address, ConsensusError>;
     fn quorum_threshold(&self) -> Result<u64, ConsensusError>;
     fn is_finalized(&self, height: BlockHeight, block_hash: Hash256, vote_power: u64) -> bool;
 }
@@ -193,10 +194,7 @@ impl ConsensusRoundState {
                     // Ready for Commit phase
                 }
                 VotePhase::Commit => {
-                    if self
-                        .finalized_hash
-                        .is_some_and(|prev| prev != target_hash)
-                    {
+                    if self.finalized_hash.is_some_and(|prev| prev != target_hash) {
                         return Err(ConsensusError::SafetyInvariantViolation);
                     }
                     self.finalized_hash = Some(target_hash);

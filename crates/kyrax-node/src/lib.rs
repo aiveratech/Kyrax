@@ -56,8 +56,7 @@ pub struct GenesisConfig {
 
 impl GenesisConfig {
     pub fn validate(&self) -> Result<(), NodeError> {
-        ChainId::new(self.chain_id.clone())
-            .map_err(|e| NodeError::InvalidConfig(e.to_string()))?;
+        ChainId::new(self.chain_id.clone()).map_err(|e| NodeError::InvalidConfig(e.to_string()))?;
 
         if self.target_block_time_ms < 250 {
             return Err(NodeError::InvalidConfig(
@@ -128,7 +127,10 @@ mod tests {
         let cfg = NodeConfig::local_devnet_default("val-1").unwrap();
         assert_eq!(cfg.chain_id.as_str(), "kyrax-local-devnet-0");
         assert!(cfg.simulated_mode);
-        assert_eq!(cfg.consensus_status(), "RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE");
+        assert_eq!(
+            cfg.consensus_status(),
+            "RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE"
+        );
     }
 
     #[test]

@@ -31,7 +31,9 @@ fn full_stack_tx_block_merkle_consensus_and_storage_pipeline() {
             })
             .collect(),
     };
-    genesis.validate().expect("4-validator genesis must be valid");
+    genesis
+        .validate()
+        .expect("4-validator genesis must be valid");
 
     // 2. Build and sign a transfer transaction using audited Ed25519
     let alice = KeyPair::generate();

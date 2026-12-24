@@ -41,7 +41,8 @@ pub struct SignedTransaction {
 
 impl SignedTransaction {
     pub fn tx_hash(&self) -> Result<Hash256, CoreError> {
-        let bytes = bincode::serialize(self).map_err(|e| CoreError::Serialization(e.to_string()))?;
+        let bytes =
+            bincode::serialize(self).map_err(|e| CoreError::Serialization(e.to_string()))?;
         Ok(sha256_domain(b"KYRAX_TX_ID_V1", &bytes))
     }
 
@@ -73,7 +74,8 @@ pub struct BlockHeader {
 
 impl BlockHeader {
     pub fn hash(&self) -> Result<Hash256, CoreError> {
-        let bytes = bincode::serialize(self).map_err(|e| CoreError::Serialization(e.to_string()))?;
+        let bytes =
+            bincode::serialize(self).map_err(|e| CoreError::Serialization(e.to_string()))?;
         Ok(sha256_domain(b"KYRAX_BLOCK_HEADER_V1", &bytes))
     }
 }

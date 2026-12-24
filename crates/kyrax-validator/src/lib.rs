@@ -36,9 +36,7 @@ impl SigningWatermark {
         }
         if height == self.last_height
             && round == self.last_round
-            && self
-                .last_signed_hash
-                .is_some_and(|prev| prev != block_hash)
+            && self.last_signed_hash.is_some_and(|prev| prev != block_hash)
         {
             return Err(ValidatorError::DoubleSignPrevented);
         }
@@ -75,7 +73,8 @@ impl ValidatorNode {
         round: Round,
         block_hash: Hash256,
     ) -> Result<kyrax_cryptography::DigitalSignature, ValidatorError> {
-        self.watermark.check_and_advance(height, round, block_hash)?;
+        self.watermark
+            .check_and_advance(height, round, block_hash)?;
         Ok(self.keypair.sign(block_hash.as_bytes()))
     }
 }
@@ -99,8 +98,8 @@ mod tests {
         let h2 = Hash256::from_bytes([2u8; 32]);
         assert!(node.safe_sign_proposal_digest(5, 0, h1).is_ok());
         assert_eq!(
-            node.safe_sign_proposal_digest(5, 0, h2).unwrap_err(),
-            ValidatorError::DoubleSignPrevented
+            node.safe_sign_proposal_digest(5, 0, h2).err(),
+            Some(ValidatorError::DoubleSignPrevented)
         );
     }
 }
