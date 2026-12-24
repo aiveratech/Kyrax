@@ -1,0 +1,144 @@
+openapi: 3.1.0
+info:
+  title: KYRAX Layer 1 Node & Explorer API
+  version: 1.0.0
+  description: >
+    Standardized API contract for KYRAX Layer 1. In preview environments without a live
+    Rust node connection, every response carries dataSource: "SIMULATED" and isLiveBlockchain: false.
+servers:
+  - url: /api/v1
+paths:
+  /health:
+    get:
+      summary: Service, current phase, and Rust node connection status
+      responses:
+        "200":
+          description: Health envelope
+  /network:
+    get:
+      summary: Network overview summary
+      responses:
+        "200":
+          description: Network overview envelope
+  /blocks:
+    get:
+      summary: List recent blocks
+      responses:
+        "200":
+          description: Block list envelope
+  /blocks/{height}:
+    get:
+      summary: Get block details and included transactions
+      parameters:
+        - name: height
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Block detail envelope
+        "400":
+          description: INVALID_HEIGHT
+        "404":
+          description: BLOCK_NOT_FOUND
+  /transactions:
+    get:
+      summary: List recent transactions
+      responses:
+        "200":
+          description: Transaction list envelope
+  /transactions/{hash}:
+    get:
+      summary: Get transaction details by hash
+      parameters:
+        - name: hash
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Transaction detail envelope
+        "404":
+          description: TX_NOT_FOUND
+  /validators:
+    get:
+      summary: List validator set entries
+      responses:
+        "200":
+          description: Validator list envelope
+  /validators/{id}:
+    get:
+      summary: Get validator details and recent proposed blocks
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Validator detail envelope
+        "404":
+          description: VALIDATOR_NOT_FOUND
+  /accounts/{address}:
+    get:
+      summary: Get account state summary and related transactions
+      parameters:
+        - name: address
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Account detail envelope
+        "404":
+          description: ACCOUNT_NOT_FOUND
+  /devnet/nodes:
+    get:
+      summary: List 4-validator local devnet node topology
+      responses:
+        "200":
+          description: Devnet node list envelope
+  /metrics:
+    get:
+      summary: Observability JSON metrics contract
+      responses:
+        "200":
+          description: Metrics envelope
+  /search:
+    get:
+      summary: Unified search across blocks, transactions, and validators
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Search result envelope
+  /consensus/simulate:
+    post:
+      summary: Run deterministic BFT fault scenario simulation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scenarioId]
+              properties:
+                scenarioId:
+                  type: string
+                totalValidators:
+                  type: integer
+                  minimum: 4
+                  maximum: 25
+      responses:
+        "200":
+          description: Simulation outcome envelope
+        "400":
+          description: INVALID_SCENARIO or INVALID_JSON

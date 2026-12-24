@@ -1,0 +1,12 @@
+[package]
+name = "kyrax-validator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Validator node lifecycle, duty scheduling, and local signing boundary for KYRAX."
+
+[dependencies]
+kyrax-types.workspace = true
+kyrax-cryptography.workspace = true
+kyrax-consensus.workspace = true
+thiserror.workspace = true

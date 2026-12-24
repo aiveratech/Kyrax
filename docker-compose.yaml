@@ -1,0 +1,102 @@
+# KYRAX Local Devnet Compose Topology (Phase 1 Foundation Template)
+# Spins up 3 isolated validator node containers for Phase 5 multi-node testing
+# plus the Institutional Developer Portal / Explorer web container.
+# No real keys or production economic assets should ever be mounted here.
+
+services:
+  kyrax-validator-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kyrax-val-1
+    profiles: ["devnet"]
+    environment:
+      - KYRAX_NODE_ID=val-1
+      - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_P2P_BIND=0.0.0.0:26656
+      - KYRAX_RPC_BIND=0.0.0.0:26657
+      - KYRAX_LOG_LEVEL=info
+    ports:
+      - "26656:26656"
+      - "26657:26657"
+    networks:
+      - kyrax-devnet
+
+  kyrax-validator-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kyrax-val-2
+    profiles: ["devnet"]
+    environment:
+      - KYRAX_NODE_ID=val-2
+      - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_P2P_BIND=0.0.0.0:26656
+      - KYRAX_RPC_BIND=0.0.0.0:26657
+      - KYRAX_BOOTSTRAP_PEERS=kyrax-validator-1:26656
+    ports:
+      - "26666:26656"
+      - "26667:26657"
+    depends_on:
+      - kyrax-validator-1
+    networks:
+      - kyrax-devnet
+
+  kyrax-validator-3:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kyrax-val-3
+    profiles: ["devnet"]
+    environment:
+      - KYRAX_NODE_ID=val-3
+      - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_P2P_BIND=0.0.0.0:26656
+      - KYRAX_RPC_BIND=0.0.0.0:26657
+      - KYRAX_BOOTSTRAP_PEERS=kyrax-validator-1:26656
+    ports:
+      - "26676:26656"
+      - "26677:26657"
+    depends_on:
+      - kyrax-validator-1
+    networks:
+      - kyrax-devnet
+
+  kyrax-validator-4:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kyrax-val-4
+    profiles: ["devnet"]
+    environment:
+      - KYRAX_NODE_ID=val-4
+      - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_P2P_BIND=0.0.0.0:26656
+      - KYRAX_RPC_BIND=0.0.0.0:26657
+      - KYRAX_BOOTSTRAP_PEERS=kyrax-validator-1:26656
+    ports:
+      - "26686:26656"
+      - "26687:26657"
+    depends_on:
+      - kyrax-validator-1
+    networks:
+      - kyrax-devnet
+
+  kyrax-portal:
+    image: node:22-bookworm-slim
+    container_name: kyrax-developer-portal
+    working_dir: /app
+    volumes:
+      - .:/app
+    command: sh -c "npm install && npm run build && npm run start"
+    environment:
+      - PORT=3000
+      - KYRAX_NETWORK_MODE=simulated-devnet
+    ports:
+      - "3000:3000"
+    networks:
+      - kyrax-devnet
+
+networks:
+  kyrax-devnet:
+    driver: bridge

@@ -1,0 +1,11 @@
+[package]
+name = "kyrax-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Foundational primitive types, identifiers, and error primitives for KYRAX Layer 1."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+hex.workspace = true

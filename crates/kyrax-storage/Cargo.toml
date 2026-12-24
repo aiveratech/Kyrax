@@ -1,0 +1,9 @@
+[package]
+name = "kyrax-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pluggable key-value storage abstraction with atomic batch commits for KYRAX."
+
+[dependencies]
+thiserror.workspace = true

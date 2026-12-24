@@ -1,0 +1,14 @@
+[package]
+name = "kyrax-cryptography"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Audited cryptographic standard wrappers for KYRAX (SHA-256, Ed25519). Zero custom primitives."
+
+[dependencies]
+kyrax-types.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true

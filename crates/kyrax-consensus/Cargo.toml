@@ -1,0 +1,13 @@
+[package]
+name = "kyrax-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KYRAX Consensus Engine interfaces (RESEARCH PROTOTYPE — NOT PRODUCTION SAFE)."
+
+[dependencies]
+kyrax-types.workspace = true
+kyrax-cryptography.workspace = true
+kyrax-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

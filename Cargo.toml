@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kyrax-types",
+    "crates/kyrax-cryptography",
+    "crates/kyrax-core",
+    "crates/kyrax-storage",
+    "crates/kyrax-execution",
+    "crates/kyrax-ledger",
+    "crates/kyrax-consensus",
+    "crates/kyrax-network",
+    "crates/kyrax-validator",
+    "crates/kyrax-node",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+repository = "https://github.com/aiveratech/Kyrax"
+authors = ["KYRAX Core Protocol Contributors"]
+
+[workspace.dependencies]
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+bincode = "1.3"
+
+# Error handling
+thiserror = "1.0"
+anyhow = "1.0"
+
+# Audited Cryptography Standards (No custom crypto)
+sha2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
+hex = "0.4"
+
+# Async Runtime & Networking (Reserved for Phase 4-5)
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Internal Workspace Crates
+kyrax-types = { path = "crates/kyrax-types" }
+kyrax-cryptography = { path = "crates/kyrax-cryptography" }
+kyrax-core = { path = "crates/kyrax-core" }
+kyrax-storage = { path = "crates/kyrax-storage" }
+kyrax-execution = { path = "crates/kyrax-execution" }
+kyrax-ledger = { path = "crates/kyrax-ledger" }
+kyrax-consensus = { path = "crates/kyrax-consensus" }
+kyrax-network = { path = "crates/kyrax-network" }
+kyrax-validator = { path = "crates/kyrax-validator" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,29 @@
+{
+  "chain_id": "kyrax-local-devnet-0",
+  "genesis_time": "2026-12-24T00:00:00Z",
+  "note": "NON-SECRET LOCAL DEVNET TEMPLATE ONLY. No private keys, no real economic value, no finalized coin ticker or supply cap.",
+  "consensus_status": "RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE",
+  "target_block_time_ms": 2400,
+  "validators": [
+    {
+      "id": "val-1",
+      "address": "kyx1_0000000000000000000000000000000000000000000000000000000000000001",
+      "voting_power": 100
+    },
+    {
+      "id": "val-2",
+      "address": "kyx1_0000000000000000000000000000000000000000000000000000000000000002",
+      "voting_power": 100
+    },
+    {
+      "id": "val-3",
+      "address": "kyx1_0000000000000000000000000000000000000000000000000000000000000003",
+      "voting_power": 100
+    },
+    {
+      "id": "val-4",
+      "address": "kyx1_0000000000000000000000000000000000000000000000000000000000000004",
+      "voting_power": 100
+    }
+  ]
+}

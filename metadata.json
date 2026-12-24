@@ -1,0 +1,6 @@
+{
+  "name": "KYRAX Blockchain",
+  "description": "Independent Layer 1 Blockchain — Phase 1 Engineering Foundation, Rust Workspace Architecture, Consensus Research, and Institutional Developer Portal (Simulated Devnet Data).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

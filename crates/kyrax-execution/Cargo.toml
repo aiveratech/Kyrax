@@ -1,0 +1,13 @@
+[package]
+name = "kyrax-execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic transaction execution engine interface for KYRAX Layer 1."
+
+[dependencies]
+kyrax-types.workspace = true
+kyrax-core.workspace = true
+kyrax-cryptography.workspace = true
+serde.workspace = true
+thiserror.workspace = true
