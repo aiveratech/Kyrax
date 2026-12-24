@@ -1,7 +1,7 @@
 # KYRAX Layer 1 — Multi-Stage Development & Node Container
 # NOTE: Phase C/D research prototype image. Not intended for Mainnet or economic value.
 
-FROM rust:stable-slim-bookworm AS rust-builder
+FROM rust:1.85.0-slim-bookworm AS rust-builder
 
 WORKDIR /workspace
 
