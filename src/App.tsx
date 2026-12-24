@@ -20,6 +20,7 @@ import { DevnetMonitorView } from './components/DevnetMonitorView';
 import { DocsSecurityView } from './components/DocsSecurityView';
 import type {
   ApiEnvelope,
+  DataSourceMode,
   NetworkOverview,
   SimulatedBlock,
   SimulatedTransaction,
@@ -44,6 +45,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [network, setNetwork] = useState<NetworkOverview | null>(null);
+  const [dataSource, setDataSource] = useState<DataSourceMode>('DISCONNECTED');
   const [blocks, setBlocks] = useState<SimulatedBlock[]>([]);
   const [transactions, setTransactions] = useState<SimulatedTransaction[]>([]);
   const [validators, setValidators] = useState<SimulatedValidator[]>([]);
@@ -69,6 +71,7 @@ export default function App() {
       const txJson = (await txRes.json()) as ApiEnvelope<SimulatedTransaction[]>;
       const valJson = (await valRes.json()) as ApiEnvelope<SimulatedValidator[]>;
       setNetwork(netJson.data);
+      setDataSource(netJson.dataSource);
       setBlocks(blkJson.data);
       setTransactions(txJson.data);
       setValidators(valJson.data);
@@ -134,9 +137,13 @@ export default function App() {
         </nav>
 
         <div className="border-t border-[#1C3156] px-5 py-4 text-xs leading-relaxed text-[#94A3B8]">
-          <div className="font-medium text-[#67E8F9]">DEMO / SIMULATED</div>
+          <div className={`font-medium ${dataSource === 'LIVE_LOCAL_DEVNET' ? 'text-emerald-400' : 'text-[#67E8F9]'}`}>
+            {dataSource === 'LIVE_LOCAL_DEVNET' ? 'LIVE LOCAL DEVNET' : 'DISCONNECTED / SIMULATED'}
+          </div>
           <div className="mt-1">
-            Gerçek Layer 1 düğümü bağlı değildir. Ekonomik değer taşımaz.
+            {dataSource === 'LIVE_LOCAL_DEVNET'
+              ? 'Yerel Rust düğümleri bağlı (RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE).'
+              : 'Canlı node RPC bulunamadı; simülasyon fallback gösteriliyor.'}
           </div>
         </div>
       </aside>
@@ -204,8 +211,14 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-4 shrink-0">
-            <span className="hidden sm:inline font-mono text-xs text-amber-300 whitespace-nowrap">
-              SIMULATED · Canlı Node Yok
+            <span
+              className={`hidden sm:inline font-mono text-xs whitespace-nowrap ${
+                dataSource === 'LIVE_LOCAL_DEVNET' ? 'text-emerald-400' : 'text-amber-300'
+              }`}
+            >
+              {dataSource === 'LIVE_LOCAL_DEVNET'
+                ? 'LIVE LOCAL DEVNET · RPC Bağlı'
+                : 'DISCONNECTED · SIMULATED Fallback'}
             </span>
             <button
               type="button"
@@ -258,7 +271,12 @@ export default function App() {
 
         <footer className="border-t border-[#1C3156] px-4 py-5 text-xs text-[#64748B] md:px-8">
           <div className="mx-auto flex max-w-[1440px] flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <span>KYRAX Layer 1 — RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE · Canlı Node Bağlı Değil · Tüm portal verileri SIMULATED moddadır.</span>
+            <span>
+              KYRAX Layer 1 — RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE · Veri Modu:{' '}
+              {dataSource === 'LIVE_LOCAL_DEVNET'
+                ? 'LIVE_LOCAL_DEVNET (Yerel 4-Node RPC)'
+                : 'DISCONNECTED / SIMULATED'}
+            </span>
             <span>Yerel devnet profili · Mainnet değildir</span>
           </div>
         </footer>

@@ -1,4 +1,4 @@
-export type DataSourceMode = 'SIMULATED';
+export type DataSourceMode = 'LIVE_LOCAL_DEVNET' | 'SIMULATED' | 'DISCONNECTED';
 
 export interface ApiEnvelope<T> {
   apiVersion: 'v1';
@@ -19,7 +19,7 @@ export interface NetworkOverview {
   totalValidators: number;
   networkHealthLabel: string;
   networkMode?: string;
-  connectionState?: 'SIMULATED_NO_LIVE_NODE';
+  connectionState?: 'CONNECTED_LOCAL_DEVNET' | 'DISCONNECTED' | 'SIMULATED_NO_LIVE_NODE';
   peerCountSimulated: number;
   pendingTransactions: number;
   finalizedHeight: number;
@@ -37,7 +37,7 @@ export interface SimulatedBlock {
   proposerLabel: string;
   timestamp: string;
   txCount: number;
-  finalityStatus: 'Finalized (Simulated)' | 'PreCommit (Simulated)';
+  finalityStatus: 'Finalized (Live Devnet)' | 'Finalized (Simulated)' | 'PreCommit (Simulated)';
   sizeBytes: number;
 }
 
@@ -60,7 +60,7 @@ export interface SimulatedValidator {
   address: string;
   votingPower: number;
   sharePercent: number;
-  status: 'Active (Simulated)' | 'Standby (Simulated)' | 'Offline Test';
+  status: 'Active (Live Devnet)' | 'Active (Simulated)' | 'Standby (Simulated)' | 'Offline Test';
   uptimePercent: number;
   proposedBlocks: number;
   regionLabel: string;

@@ -18,7 +18,7 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Starting validator-1..4 and kyrax-developer-portal..."
-docker compose --profile devnet up --build -d validator-1 validator-2 validator-3 validator-4 kyrax-portal
+echo "Starting kyrax-node-1..4 and kyrax-developer-portal..."
+docker compose --profile devnet up --build -d kyrax-node-1 kyrax-node-2 kyrax-node-3 kyrax-node-4 kyrax-portal
 docker compose --profile devnet ps
 

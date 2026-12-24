@@ -12,7 +12,8 @@
 //! NOTE: Local devnet research prototype (`RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE`).
 
 use crate::{
-    bootstrap_node, GenesisConfig, NodeConfig, NodeError, NodeMetrics, DEFAULT_VALIDATOR_KEY_FILE,
+    bootstrap_node, GenesisConfig, GenesisValidator, NodeConfig, NodeError, NodeMetrics,
+    DEFAULT_VALIDATOR_KEY_FILE,
 };
 use kyrax_consensus::{
     HeightConsensusState, QuorumCertificate, QuorumModel, RoundTimeoutDriver, SignedConsensusVote,
@@ -74,6 +75,45 @@ pub struct RpcBlockSummary {
     pub voter_count: usize,
     pub voters: Vec<String>,
     pub commit_qc: QuorumCertificate,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcHealthResponse {
+    pub status: String,
+    pub node_id: String,
+    pub chain_id: String,
+    pub consensus_status: String,
+    pub is_live_network: bool,
+    pub data_source: String,
+    pub current_height: BlockHeight,
+    pub finalized_height: BlockHeight,
+    pub connected_peers: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcValidatorEntry {
+    pub id: String,
+    pub address: String,
+    pub voting_power: u64,
+    pub active: bool,
+    pub is_self: bool,
+    pub consensus_status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcPeerEntry {
+    pub peer_id: String,
+    pub listen_addr: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RpcPeersResponse {
+    pub node_id: String,
+    pub peer_id: String,
+    pub p2p_listen_addr: String,
+    pub connected_peers: usize,
+    pub peers: Vec<RpcPeerEntry>,
+    pub known_peer_addrs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -356,6 +396,7 @@ struct NodeRuntime {
     store: AtomicFileStorage,
     validator: ValidatorNode,
     model: Option<QuorumModel>,
+    genesis_validators: Vec<GenesisValidator>,
     hstate: HeightConsensusState,
     finalized_height: BlockHeight,
     finalized_blocks: BTreeMap<BlockHeight, FinalizedBlockRecord>,
@@ -1032,11 +1073,12 @@ async fn handle_http_request(
         _ => return,
     };
     let req_str = String::from_utf8_lossy(&buf[..n]);
-    let path = req_str
+    let raw_path = req_str
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
 
     let (status_code, content_type, body) = if metrics_only || path == "/metrics" {
         let guard = runtime.lock().await;
@@ -1045,12 +1087,99 @@ async fn handle_http_request(
             "text/plain; version=0.0.4",
             guard.prometheus_snapshot(),
         )
-    } else if path == "/" || path == "/status" || path == "/health" {
+    } else if path == "/health" {
+        let guard = runtime.lock().await;
+        let health = RpcHealthResponse {
+            status: "ok".to_string(),
+            node_id: guard.config.node_id.clone(),
+            chain_id: guard.config.chain_id.as_str().to_string(),
+            consensus_status: CONSENSUS_MATURITY_STATUS.to_string(),
+            is_live_network: false,
+            data_source: "LOCAL_NODE_RPC".to_string(),
+            current_height: guard.hstate.height,
+            finalized_height: guard.finalized_height,
+            connected_peers: guard.peers.len(),
+        };
+        let payload = serde_json::to_string_pretty(&health).unwrap_or_else(|_| "{}".to_string());
+        ("200 OK", "application/json", payload)
+    } else if path == "/" || path == "/status" {
         let guard = runtime.lock().await;
         let payload = serde_json::to_string_pretty(&guard.status_snapshot())
             .unwrap_or_else(|_| "{}".to_string());
         ("200 OK", "application/json", payload)
-    } else if let Some(h_str) = path.strip_prefix("/block/") {
+    } else if path == "/api/v1/blocks" {
+        let guard = runtime.lock().await;
+        let blocks: Vec<RpcBlockSummary> = guard
+            .finalized_blocks
+            .values()
+            .rev()
+            .map(|rec| RpcBlockSummary {
+                height: rec.height,
+                block_hash: rec.block_hash.to_string(),
+                voter_count: rec.commit_qc.votes.len(),
+                voters: rec
+                    .commit_qc
+                    .votes
+                    .iter()
+                    .map(|v| v.vote.voter.to_string())
+                    .collect(),
+                commit_qc: rec.commit_qc.clone(),
+            })
+            .collect();
+        let payload = serde_json::to_string_pretty(&blocks).unwrap_or_else(|_| "[]".to_string());
+        ("200 OK", "application/json", payload)
+    } else if path == "/api/v1/validators" {
+        let guard = runtime.lock().await;
+        let self_addr = guard.validator.address().to_string();
+        let vals: Vec<RpcValidatorEntry> = if guard.genesis_validators.is_empty() {
+            vec![RpcValidatorEntry {
+                id: guard.config.node_id.clone(),
+                address: self_addr,
+                voting_power: 1,
+                active: true,
+                is_self: true,
+                consensus_status: CONSENSUS_MATURITY_STATUS.to_string(),
+            }]
+        } else {
+            guard
+                .genesis_validators
+                .iter()
+                .map(|v| RpcValidatorEntry {
+                    id: v.id.clone(),
+                    address: v.address.clone(),
+                    voting_power: v.voting_power,
+                    active: true,
+                    is_self: v.address == self_addr,
+                    consensus_status: CONSENSUS_MATURITY_STATUS.to_string(),
+                })
+                .collect()
+        };
+        let payload = serde_json::to_string_pretty(&vals).unwrap_or_else(|_| "[]".to_string());
+        ("200 OK", "application/json", payload)
+    } else if path == "/api/v1/peers" {
+        let guard = runtime.lock().await;
+        let peers: Vec<RpcPeerEntry> = guard
+            .peers
+            .keys()
+            .map(|pid| RpcPeerEntry {
+                peer_id: pid.0.clone(),
+                listen_addr: guard.peer_listen_addrs.get(pid).cloned(),
+            })
+            .collect();
+        let resp = RpcPeersResponse {
+            node_id: guard.config.node_id.clone(),
+            peer_id: guard.p2p_identity.peer_id.0.clone(),
+            p2p_listen_addr: guard.p2p_listen_addr.to_string(),
+            connected_peers: peers.len(),
+            peers,
+            known_peer_addrs: guard.known_addrs.iter().cloned().collect(),
+        };
+        let payload = serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string());
+        ("200 OK", "application/json", payload)
+    } else if let Some(h_str) = path
+        .strip_prefix("/block/")
+        .or_else(|| path.strip_prefix("/api/v1/blocks/"))
+    {
         if let Ok(h) = h_str.parse::<BlockHeight>() {
             let guard = runtime.lock().await;
             if let Some(rec) = guard.finalized_blocks.get(&h) {
@@ -1113,7 +1242,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     let data_dir = cfg.data_dir.as_ref().ok_or(NodeError::MissingDataDir)?;
     let p2p_identity = load_or_create_p2p_identity(&data_dir.join(DEFAULT_P2P_KEY_FILE))?;
 
-    let model = match &cfg.genesis_file {
+    let (model, genesis_validators) = match &cfg.genesis_file {
         Some(path) => {
             let genesis = GenesisConfig::load_from_file(path)?;
             if genesis.chain_id != cfg.chain_id.as_str() {
@@ -1123,9 +1252,10 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                     cfg.chain_id.as_str()
                 )));
             }
-            Some(genesis.to_quorum_model()?)
+            let vals = genesis.validators.clone();
+            (Some(genesis.to_quorum_model()?), vals)
         }
-        None => None,
+        None => (None, Vec::new()),
     };
 
     let finalized_height = store
@@ -1219,6 +1349,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         store,
         validator,
         model,
+        genesis_validators,
         hstate,
         finalized_height,
         finalized_blocks,

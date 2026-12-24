@@ -45,13 +45,20 @@ export function OverviewView({
               <span aria-hidden="true" className="text-[#475569]">·</span>
               <span>{network?.phase ?? 'Phase 3 — Core Engine (Prototype)'}</span>
               <span aria-hidden="true" className="text-[#475569]">·</span>
-              <span>DEMO / SIMULATED</span>
+              <span>
+                {network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
+                  ? 'LIVE LOCAL DEVNET RPC'
+                  : 'DISCONNECTED / SIMULATED'}
+              </span>
             </div>
             <h1 className="text-3xl font-bold tracking-tight text-white md:text-4xl">
               KYRAX Çekirdek Ağ ve Geliştirici Portalı
             </h1>
             <p className="max-w-xl text-sm leading-relaxed text-[#CBD5E1] md:text-base">
-              10 modüllü Rust çalışma alanı, deterministik yürütme taslağı, kriptografik güvenlik standartları ve etkileşimli konsensüs simülatörüyle oluşturulan kurumsal mühendislik temeli. Gerçek ağ bağlantısı bulunmadığından tüm zincir metrikleri simülasyon verisidir.
+              10 modüllü Rust çalışma alanı, deterministik yürütme, Noise XX P2P konsensüs motoru ve gerçek RPC izleme paneli.{' '}
+              {network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
+                ? 'Şu anda çalışan yerel KYRAX Rust düğüm kümesinden canlı RPC verisi okunmaktadır.'
+                : 'Canlı Rust düğüm RPC bağlantısı bulunmadığından veriler DISCONNECTED / SIMULATED fallback modundadır.'}
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
@@ -78,8 +85,16 @@ export function OverviewView({
               {network?.chainId ?? 'kyrax-local-devnet-0'}
             </div>
             <div className="pt-2">Veri Kaynağı</div>
-            <div className="font-mono text-xs font-medium text-[#67E8F9]">
-              SIMULATED (Canlı Ağ Yok)
+            <div
+              className={`font-mono text-xs font-medium ${
+                network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
+                  ? 'text-emerald-400'
+                  : 'text-amber-300'
+              }`}
+            >
+              {network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
+                ? 'LIVE_LOCAL_DEVNET'
+                : 'DISCONNECTED (SIMULATED)'}
             </div>
           </div>
         </div>
@@ -88,17 +103,25 @@ export function OverviewView({
       {/* Full-Width 4-Column Metric Strip */}
       <section className="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-[#1C3156] bg-[#1C3156] sm:grid-cols-2 lg:grid-cols-4">
         <MetricCell
-          label="Blok Yüksekliği (Sim)"
+          label={
+            network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
+              ? 'Blok Yüksekliği (Canlı Devnet)'
+              : 'Blok Yüksekliği (Sim)'
+          }
           value={network ? `#${network.blockHeight.toLocaleString('tr-TR')}` : '—'}
           meta={`Kesinleşen #${network ? network.finalizedHeight.toLocaleString('tr-TR') : '—'}`}
         />
         <MetricCell
-          label="Doğrulayıcı Kümesi (Sim)"
+          label={
+            network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
+              ? 'Doğrulayıcı Kümesi (Canlı)'
+              : 'Doğrulayıcı Kümesi (Sim)'
+          }
           value={network ? `${network.activeValidators} / ${network.totalValidators}` : '—'}
-          meta={`Eşzamanlı simüle düğüm · ${network?.peerCountSimulated ?? 0} peer`}
+          meta={`${network?.peerCountSimulated ?? 0} aktif P2P eş`}
         />
         <MetricCell
-          label="Hedef Blok Süresi (Sim)"
+          label="Hedef Blok Süresi"
           value={network ? `${(network.targetBlockTimeMs / 1000).toFixed(1)} sn` : '—'}
           meta="Araştırma parametresi"
         />

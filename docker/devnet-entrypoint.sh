@@ -10,8 +10,8 @@ SHARED_DIR="${KYRAX_SHARED_DIR:-/shared}"
 IDENT_DIR="${SHARED_DIR}/identities"
 GENESIS_PATH="${KYRAX_GENESIS_FILE:-${SHARED_DIR}/genesis.json}"
 CHAIN_ID="${KYRAX_CHAIN_ID:-kyrax-local-devnet-0}"
-NODE_ID="${KYRAX_NODE_ID:-validator-1}"
-EXPECTED_VALIDATORS="${KYRAX_EXPECTED_VALIDATORS:-validator-1 validator-2 validator-3 validator-4}"
+NODE_ID="${KYRAX_NODE_ID:-kyrax-node-1}"
+EXPECTED_VALIDATORS="${KYRAX_EXPECTED_VALIDATORS:-kyrax-node-1 kyrax-node-2 kyrax-node-3 kyrax-node-4}"
 
 mkdir -p "${IDENT_DIR}"
 
@@ -36,7 +36,7 @@ if [ "${KYRAX_AUTO_GENESIS:-1}" = "1" ] && [ ! -f "${GENESIS_PATH}" ]; then
     sleep 0.5
   done
 
-  if [ "${NODE_ID}" = "validator-1" ] || [ ! -f "${GENESIS_PATH}" ]; then
+  if [ "${NODE_ID}" = "kyrax-node-1" ] || [ ! -f "${GENESIS_PATH}" ]; then
     TMP_GEN="${SHARED_DIR}/.genesis.json.tmp.$$"
     jq -s --arg cid "${CHAIN_ID}" '{
       chain_id: $cid,

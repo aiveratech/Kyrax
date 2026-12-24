@@ -4,14 +4,14 @@
 # No secret keys or real economic value are embedded in this configuration.
 
 services:
-  validator-1:
+  kyrax-node-1:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: kyrax-validator-1
+    container_name: kyrax-node-1
     profiles: ["devnet"]
     environment:
-      - KYRAX_NODE_ID=validator-1
+      - KYRAX_NODE_ID=kyrax-node-1
       - KYRAX_NETWORK=local-devnet
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
       - KYRAX_VALIDATOR_MODE=persistent-devnet
@@ -27,28 +27,28 @@ services:
       - KYRAX_BLOCK_INTERVAL_MS=1000
       - KYRAX_ROUND_TIMEOUT_MS=3000
     volumes:
-      - val-1-data:/data
+      - node-1-data:/data
       - devnet-shared:/shared
     ports:
       - "26656:26656"
       - "26657:26657"
       - "9101:9100"
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:26657/status >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:26657/health >/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 12
     networks:
       - kyrax-devnet
 
-  validator-2:
+  kyrax-node-2:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: kyrax-validator-2
+    container_name: kyrax-node-2
     profiles: ["devnet"]
     environment:
-      - KYRAX_NODE_ID=validator-2
+      - KYRAX_NODE_ID=kyrax-node-2
       - KYRAX_NETWORK=local-devnet
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
       - KYRAX_VALIDATOR_MODE=persistent-devnet
@@ -59,35 +59,35 @@ services:
       - KYRAX_METRICS_BIND=0.0.0.0:9100
       - KYRAX_SERVE_METRICS=1
       - KYRAX_LOG_LEVEL=info
-      - KYRAX_BOOTSTRAP_PEERS=validator-1:26656
+      - KYRAX_BOOTSTRAP_PEERS=kyrax-node-1:26656
       - KYRAX_GENESIS_FILE=/shared/genesis.json
       - KYRAX_BLOCK_INTERVAL_MS=1000
       - KYRAX_ROUND_TIMEOUT_MS=3000
     volumes:
-      - val-2-data:/data
+      - node-2-data:/data
       - devnet-shared:/shared
     ports:
       - "26666:26656"
       - "26667:26657"
       - "9102:9100"
     depends_on:
-      - validator-1
+      - kyrax-node-1
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:26657/status >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:26657/health >/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 12
     networks:
       - kyrax-devnet
 
-  validator-3:
+  kyrax-node-3:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: kyrax-validator-3
+    container_name: kyrax-node-3
     profiles: ["devnet"]
     environment:
-      - KYRAX_NODE_ID=validator-3
+      - KYRAX_NODE_ID=kyrax-node-3
       - KYRAX_NETWORK=local-devnet
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
       - KYRAX_VALIDATOR_MODE=persistent-devnet
@@ -98,35 +98,35 @@ services:
       - KYRAX_METRICS_BIND=0.0.0.0:9100
       - KYRAX_SERVE_METRICS=1
       - KYRAX_LOG_LEVEL=info
-      - KYRAX_BOOTSTRAP_PEERS=validator-2:26656
+      - KYRAX_BOOTSTRAP_PEERS=kyrax-node-2:26656
       - KYRAX_GENESIS_FILE=/shared/genesis.json
       - KYRAX_BLOCK_INTERVAL_MS=1000
       - KYRAX_ROUND_TIMEOUT_MS=3000
     volumes:
-      - val-3-data:/data
+      - node-3-data:/data
       - devnet-shared:/shared
     ports:
       - "26676:26656"
       - "26677:26657"
       - "9103:9100"
     depends_on:
-      - validator-2
+      - kyrax-node-2
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:26657/status >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:26657/health >/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 12
     networks:
       - kyrax-devnet
 
-  validator-4:
+  kyrax-node-4:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: kyrax-validator-4
+    container_name: kyrax-node-4
     profiles: ["devnet"]
     environment:
-      - KYRAX_NODE_ID=validator-4
+      - KYRAX_NODE_ID=kyrax-node-4
       - KYRAX_NETWORK=local-devnet
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
       - KYRAX_VALIDATOR_MODE=persistent-devnet
@@ -137,21 +137,21 @@ services:
       - KYRAX_METRICS_BIND=0.0.0.0:9100
       - KYRAX_SERVE_METRICS=1
       - KYRAX_LOG_LEVEL=info
-      - KYRAX_BOOTSTRAP_PEERS=validator-3:26656
+      - KYRAX_BOOTSTRAP_PEERS=kyrax-node-3:26656
       - KYRAX_GENESIS_FILE=/shared/genesis.json
       - KYRAX_BLOCK_INTERVAL_MS=1000
       - KYRAX_ROUND_TIMEOUT_MS=3000
     volumes:
-      - val-4-data:/data
+      - node-4-data:/data
       - devnet-shared:/shared
     ports:
       - "26686:26656"
       - "26687:26657"
       - "9104:9100"
     depends_on:
-      - validator-3
+      - kyrax-node-3
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:26657/status >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:26657/health >/dev/null || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -168,21 +168,20 @@ services:
     environment:
       - PORT=3000
       - KYRAX_NETWORK=local-devnet
-      - KYRAX_NETWORK_MODE=simulated-devnet
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
+      - KYRAX_NODE_RPCS=http://kyrax-node-1:26657,http://kyrax-node-2:26657,http://kyrax-node-3:26657,http://kyrax-node-4:26657
     ports:
       - "3000:3000"
     networks:
       - kyrax-devnet
 
 volumes:
-  val-1-data:
-  val-2-data:
-  val-3-data:
-  val-4-data:
+  node-1-data:
+  node-2-data:
+  node-3-data:
+  node-4-data:
   devnet-shared:
 
 networks:
   kyrax-devnet:
     driver: bridge
-
