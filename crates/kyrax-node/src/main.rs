@@ -11,7 +11,7 @@ fn main() {
         .expect("default local devnet configuration must be valid");
 
     let _storage = InMemoryStorage::default();
-    let validator = ValidatorNode::new_ephemeral();
+    let validator = ValidatorNode::new_ephemeral(config.chain_id.clone());
 
     info!(
         node_id = %config.node_id,

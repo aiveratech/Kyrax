@@ -72,12 +72,28 @@ impl GenesisConfig {
 
         let mut seen_ids = BTreeSet::new();
         let mut seen_addrs = BTreeSet::new();
+        let mut total_power = 0u128;
         for v in &self.validators {
             if v.id.trim().is_empty() || v.voting_power == 0 {
                 return Err(NodeError::InvalidGenesis(
                     "validator id must be non-empty and voting_power must be > 0".to_string(),
                 ));
             }
+            let hex_part = v.address.strip_prefix("kyx1_").ok_or_else(|| {
+                NodeError::InvalidGenesis(format!(
+                    "invalid validator address prefix: {}",
+                    v.address
+                ))
+            })?;
+            if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(NodeError::InvalidGenesis(format!(
+                    "validator address must be kyx1_ followed by 64 hex chars: {}",
+                    v.address
+                )));
+            }
+            total_power = total_power
+                .checked_add(u128::from(v.voting_power))
+                .ok_or_else(|| NodeError::InvalidGenesis("total voting power overflow".into()))?;
             if !seen_ids.insert(&v.id) {
                 return Err(NodeError::InvalidGenesis(format!(
                     "duplicate validator id: {}",
@@ -91,6 +107,7 @@ impl GenesisConfig {
                 )));
             }
         }
+        let _ = total_power;
 
         Ok(())
     }
@@ -115,7 +132,7 @@ mod tests {
             validators: (0..count)
                 .map(|i| GenesisValidator {
                     id: format!("val-{i}"),
-                    address: format!("kyx1_{i:040x}"),
+                    address: format!("kyx1_{i:064x}"),
                     voting_power: 100,
                 })
                 .collect(),

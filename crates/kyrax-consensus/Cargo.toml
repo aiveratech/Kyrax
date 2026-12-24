@@ -9,5 +9,6 @@ description = "KYRAX Consensus Engine interfaces (RESEARCH PROTOTYPE — NOT PRO
 kyrax-types.workspace = true
 kyrax-cryptography.workspace = true
 kyrax-core.workspace = true
+bincode.workspace = true
 serde.workspace = true
 thiserror.workspace = true

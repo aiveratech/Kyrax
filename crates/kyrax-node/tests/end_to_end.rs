@@ -13,7 +13,7 @@ use kyrax_ledger::{
 };
 use kyrax_node::{GenesisConfig, GenesisValidator};
 use kyrax_storage::{InMemoryStorage, StorageBackend};
-use kyrax_types::{Address, ChainId, Hash256};
+use kyrax_types::{ChainId, Hash256};
 
 #[test]
 fn full_stack_tx_block_merkle_consensus_and_storage_pipeline() {
@@ -26,7 +26,7 @@ fn full_stack_tx_block_merkle_consensus_and_storage_pipeline() {
         validators: (0..4)
             .map(|i| GenesisValidator {
                 id: format!("val-{i}"),
-                address: format!("kyx1_{i:040x}"),
+                address: format!("kyx1_{i:064x}"),
                 voting_power: 100,
             })
             .collect(),
@@ -97,18 +97,31 @@ fn full_stack_tx_block_merkle_consensus_and_storage_pipeline() {
     let block_hash = block.header.hash().expect("block hash");
 
     // 6. Simulate consensus finality under 1 Byzantine equivocating validator (n=4, f=1)
-    let quorum_model = QuorumModel {
-        validators: (0..4u8)
-            .map(|i| ValidatorInfo {
-                address: Address::from_bytes([i + 1; 32]),
+    let validator_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate()).collect();
+    let quorum_model = QuorumModel::new(
+        validator_keys
+            .iter()
+            .map(|kp| ValidatorInfo {
+                address: kp.public_key().derive_address(),
                 voting_power: 100,
                 active: true,
             })
             .collect(),
-    };
+    )
+    .expect("valid quorum model");
     let conflict = Hash256::from_bytes([0xff; 32]);
-    let sim = run_height_simulation(&quorum_model, 1, 0, block_hash, conflict, 0, 1)
-        .expect("simulation succeeds");
+    let sim = run_height_simulation(
+        &block.header.chain_id,
+        &quorum_model,
+        &validator_keys,
+        1,
+        0,
+        block_hash,
+        conflict,
+        0,
+        1,
+    )
+    .expect("simulation succeeds");
     assert_eq!(sim.finalized_hash, Some(block_hash));
     assert!(sim.safety_invariant_held);
     assert!(sim.equivocation_evidence_count >= 1);

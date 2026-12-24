@@ -166,6 +166,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 name = "kyrax-consensus"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "kyrax-core",
  "kyrax-cryptography",
  "kyrax-types",
@@ -267,6 +268,7 @@ dependencies = [
 name = "kyrax-validator"
 version = "0.1.0"
 dependencies = [
+ "kyrax-consensus",
  "kyrax-cryptography",
  "kyrax-types",
  "thiserror",
