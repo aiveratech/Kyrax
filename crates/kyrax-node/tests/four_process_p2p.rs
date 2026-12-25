@@ -606,12 +606,13 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
 
     wait_until(
         Duration::from_secs(25),
-        "all 4 nodes finalize height >= 4",
+        "all 4 nodes finalize and expose block 4",
         || {
             specs.iter().all(|s| {
-                http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
+                let status_ready = http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
                     .map(|st| st.connected_peers == 3 && st.finalized_height >= 4)
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                status_ready && http_get_json::<RpcBlockSummary>(&s.rpc_bind, "/block/4").is_ok()
             })
         },
     );
