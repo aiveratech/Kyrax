@@ -141,7 +141,10 @@ fn format_log_excerpt(raw: &str) -> String {
     }
     let head = lines[..25].join(" | ");
     let tail = lines[lines.len() - 45..].join(" | ");
-    format!("{head} | ...({} lines omitted)... | {tail}", lines.len() - 70)
+    format!(
+        "{head} | ...({} lines omitted)... | {tail}",
+        lines.len() - 70
+    )
 }
 
 fn dump_diagnostics(
