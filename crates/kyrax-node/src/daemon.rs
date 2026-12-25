@@ -67,6 +67,9 @@ pub struct NodeIdentitySummary {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FinalizedBlockRecord {
     pub height: BlockHeight,
+    pub prev_block_hash: Hash256,
+    pub round: Round,
+    pub proposer: Address,
     pub block_hash: Hash256,
     pub commit_qc: QuorumCertificate,
 }
@@ -357,6 +360,7 @@ fn load_finalized_blocks(
         )
     })?;
     let mut map = BTreeMap::new();
+    let mut expected_prev_hash = Hash256::ZERO;
     for h in 1..=max_height {
         let bytes = store
             .get(StorageNamespace::Blocks, &block_storage_key(h))
@@ -367,10 +371,19 @@ fn load_finalized_blocks(
         let record: FinalizedBlockRecord =
             bincode::deserialize(&bytes).map_err(|e| NodeError::StorageError(e.to_string()))?;
         if record.height != h
+            || record.prev_block_hash != expected_prev_hash
             || record.commit_qc.chain_id != *chain_id
             || record.commit_qc.height != h
+            || record.commit_qc.round != record.round
             || record.commit_qc.phase != VotePhase::Commit
             || record.commit_qc.block_hash != record.block_hash
+            || derive_candidate_block_hash(
+                chain_id,
+                record.height,
+                record.round,
+                record.proposer,
+                record.prev_block_hash,
+            ) != record.block_hash
         {
             return Err(NodeError::StorageError(format!(
                 "inconsistent finalized block record at height {h}"
@@ -379,6 +392,7 @@ fn load_finalized_blocks(
         record.commit_qc.verify(chain_id, model).map_err(|e| {
             NodeError::StorageError(format!("invalid finalized block QC at height {h}: {e}"))
         })?;
+        expected_prev_hash = record.block_hash;
         map.insert(h, record);
     }
     Ok(map)
@@ -833,8 +847,44 @@ impl NodeRuntime {
         if self.halted_reason.is_some() || height <= self.finalized_height {
             return;
         }
+        let Some(model) = self.model.as_ref() else {
+            self.halt_consensus("cannot finalize without validator model".into());
+            return;
+        };
+        if height != self.finalized_height.saturating_add(1)
+            || commit_qc.verify(&self.config.chain_id, model).is_err()
+            || commit_qc.phase != VotePhase::Commit
+            || commit_qc.height != height
+            || commit_qc.round != commit_qc.votes.first().map(|v| v.vote.round).unwrap_or(u64::MAX)
+        {
+            self.halt_consensus("refusing inconsistent finalized block/QC".into());
+            return;
+        }
+        let round = commit_qc.round;
+        let proposer = match model.select_proposer_round_robin(height, round) {
+            Ok(address) => address,
+            Err(err) => {
+                self.halt_consensus(format!("cannot derive finalized proposer: {err}"));
+                return;
+            }
+        };
+        let prev_block_hash = self.prev_finalized_hash();
+        if derive_candidate_block_hash(
+            &self.config.chain_id,
+            height,
+            round,
+            proposer,
+            prev_block_hash,
+        ) != block_hash
+        {
+            self.halt_consensus("finalized block hash does not match canonical header".into());
+            return;
+        }
         let record = FinalizedBlockRecord {
             height,
+            prev_block_hash,
+            round,
+            proposer,
             block_hash,
             commit_qc: commit_qc.clone(),
         };
@@ -863,6 +913,9 @@ impl NodeRuntime {
         if broadcast_sync {
             self.broadcast(NetworkMessage::SyncResponse {
                 height,
+                prev_block_hash,
+                round,
+                proposer,
                 block_hash,
                 commit_qc,
             });
@@ -933,6 +986,9 @@ impl NodeRuntime {
                     {
                         let _ = handle.tx.try_send(NetworkMessage::SyncResponse {
                             height: rec.height,
+                            prev_block_hash: rec.prev_block_hash,
+                            round: rec.round,
+                            proposer: rec.proposer,
                             block_hash: rec.block_hash,
                             commit_qc: rec.commit_qc.clone(),
                         });
@@ -941,16 +997,30 @@ impl NodeRuntime {
             }
             NetworkMessage::SyncResponse {
                 height,
+                prev_block_hash,
+                round,
+                proposer,
                 block_hash,
                 commit_qc,
             } => {
                 let Some(model) = self.model.clone() else {
                     return;
                 };
+                let expected_proposer = model.select_proposer_round_robin(height, round).ok();
                 if commit_qc.verify(&self.config.chain_id, &model).is_err()
                     || commit_qc.phase != VotePhase::Commit
                     || commit_qc.height != height
+                    || commit_qc.round != round
                     || commit_qc.block_hash != block_hash
+                    || prev_block_hash != self.prev_finalized_hash()
+                    || expected_proposer != Some(proposer)
+                    || derive_candidate_block_hash(
+                        &self.config.chain_id,
+                        height,
+                        round,
+                        proposer,
+                        prev_block_hash,
+                    ) != block_hash
                 {
                     self.rejected_invalid_messages += 1;
                     return;
@@ -967,10 +1037,15 @@ impl NodeRuntime {
                     self.rejected_invalid_messages += 1;
                     return;
                 }
+                // A bare QC carries no parent hash/header. It cannot advance finalized
+                // state; request the corresponding header-bearing SyncResponse instead.
                 if qc.phase == VotePhase::Commit && qc.height > self.finalized_height {
-                    let h = qc.height;
-                    let hash = qc.block_hash;
-                    self.commit_finalized_block(h, hash, qc, false);
+                    if let Some(handle) = self.peers.get(&from_peer) {
+                        let _ = handle.tx.try_send(NetworkMessage::SyncRequest {
+                            from_height: self.finalized_height.saturating_add(1),
+                            max_blocks: 32,
+                        });
+                    }
                 }
             }
             NetworkMessage::BlockProposal(prop) => {
@@ -1838,6 +1913,9 @@ mod daemon_tests {
         let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
         let record = FinalizedBlockRecord {
             height: 1,
+            prev_block_hash: Hash256::ZERO,
+            round: 0,
+            proposer: Address::from_bytes([0x11; 32]),
             block_hash: Hash256::from_bytes([0x42; 32]),
             commit_qc: QuorumCertificate {
                 chain_id: chain_id.clone(),
