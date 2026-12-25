@@ -1902,6 +1902,15 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     let (store, validator) = bootstrap_node(&cfg, None)?;
     let data_dir = cfg.data_dir.as_ref().ok_or(NodeError::MissingDataDir)?;
     let p2p_identity = load_or_create_p2p_identity(&data_dir.join(DEFAULT_P2P_KEY_FILE))?;
+    info!(
+        node_id = %cfg.node_id,
+        peer_id = %p2p_identity.peer_id.0,
+        validator_address = %validator.address(),
+        p2p_bind = %cfg.p2p_bind,
+        rpc_bind = %cfg.rpc_bind,
+        metrics_bind = ?cfg.metrics_bind,
+        "Startup stage 1/5: node identities and storage initialized."
+    );
 
     let (model, genesis_validators) = match &cfg.genesis_file {
         Some(path) => {
@@ -1982,6 +1991,14 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         &cfg.chain_id,
         model.as_ref(),
     )?;
+    info!(
+        node_id = %cfg.node_id,
+        finalized_height,
+        next_height,
+        current_round = hstate.current_round,
+        restored_headers = verified_headers.len(),
+        "Startup stage 2/5: persisted state and verified headers loaded."
+    );
 
     let mut transport_cfg = TransportConfig::devnet_default(cfg.chain_id.clone());
     transport_cfg.best_height = finalized_height;
@@ -2001,6 +2018,11 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     let p2p_listen_addr = p2p_listener
         .local_addr()
         .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+    info!(
+        node_id = %cfg.node_id,
+        p2p_listen = %p2p_listen_addr,
+        "Startup stage 3/5: P2P Noise XX listener bound."
+    );
 
     let rpc_listener = TcpListener::bind(&cfg.rpc_bind).await.map_err(|e| {
         NodeError::RuntimeError(format!("RPC bind failed on '{}': {e}", cfg.rpc_bind))
@@ -2022,6 +2044,13 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     } else {
         None
     };
+    info!(
+        node_id = %cfg.node_id,
+        rpc_listen = %rpc_listen_addr,
+        metrics_bind = ?cfg.metrics_bind,
+        metrics_bound = metrics_listener.is_some(),
+        "Startup stage 4/5: RPC and metrics listeners bound."
+    );
 
     let mut known_addrs = BTreeSet::new();
     let self_adv = effective_p2p_advertise_addr(&cfg, p2p_listen_addr);
@@ -2046,15 +2075,19 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         chain_id = %cfg.chain_id.as_str(),
         p2p_listen = %p2p_listen_addr,
         rpc_listen = %rpc_listen_addr,
+        metrics_bound = metrics_listener.is_some(),
+        bootstrap_known = ?known_addrs,
         peer_id = %p2p_identity.peer_id.0,
         validator_address = %validator.address(),
         key_backend = ?validator.key_backend_kind(),
         watermark_height = wm.last_height,
         watermark_round = wm.last_round,
         restored_finalized_height = finalized_height,
+        restored_round = hstate.current_round,
+        restored_headers = verified_headers.len(),
         consensus_active = model.is_some(),
         consensus_status = %CONSENSUS_MATURITY_STATUS,
-        "KYRAX real P2P node daemon started."
+        "Startup stage 5/5: KYRAX real P2P node daemon started."
     );
 
     let rate_limiter = Arc::new(StdMutex::new(PeerRateLimiter::new(
@@ -2225,25 +2258,55 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                             .and_then(|mut it| it.next());
                         if let Some(sock) = resolved {
                             cfg_d.best_height = rt_dial.lock().await.finalized_height;
-                            if let Ok(conn) = dial_noise_tcp(sock, &priv_dial, cfg_d).await {
-                                let mut guard = rt_dial.lock().await;
-                                guard.dialing_addrs.remove(&addr_str);
-                                if conn.peer_id() != &local_p {
-                                    guard
-                                        .peer_listen_addrs
-                                        .insert(conn.peer_id().clone(), addr_str.clone());
-                                    let already = guard.peers.contains_key(conn.peer_id());
-                                    if !already || local_p < *conn.peer_id() {
-                                        let conn_id = guard.next_conn_id;
-                                        guard.next_conn_id += 1;
-                                        drop(guard);
-                                        spawn_peer_connection_tasks(
-                                            conn, false, rl_dial, ev_tx_dial, conn_id,
+                            match dial_noise_tcp(sock, &priv_dial, cfg_d).await {
+                                Ok(conn) => {
+                                    let mut guard = rt_dial.lock().await;
+                                    guard.dialing_addrs.remove(&addr_str);
+                                    if conn.peer_id() != &local_p {
+                                        guard
+                                            .peer_listen_addrs
+                                            .insert(conn.peer_id().clone(), addr_str.clone());
+                                        let already = guard.peers.contains_key(conn.peer_id());
+                                        if !already || local_p < *conn.peer_id() {
+                                            let conn_id = guard.next_conn_id;
+                                            guard.next_conn_id += 1;
+                                            debug!(
+                                                local_peer = %local_p.0,
+                                                remote_peer = %conn.peer_id().0,
+                                                target = %addr_str,
+                                                conn_id,
+                                                already,
+                                                "Outbound Noise XX dial accepted."
+                                            );
+                                            drop(guard);
+                                            spawn_peer_connection_tasks(
+                                                conn, false, rl_dial, ev_tx_dial, conn_id,
+                                            );
+                                            return;
+                                        }
+                                        debug!(
+                                            local_peer = %local_p.0,
+                                            remote_peer = %conn.peer_id().0,
+                                            target = %addr_str,
+                                            "Outbound Noise XX dial skipped due to tie-break."
                                         );
-                                        return;
                                     }
                                 }
+                                Err(err) => {
+                                    debug!(
+                                        local_peer = %local_p.0,
+                                        target = %addr_str,
+                                        error = %err,
+                                        "Outbound Noise XX dial failed; will retry."
+                                    );
+                                }
                             }
+                        } else {
+                            debug!(
+                                local_peer = %local_p.0,
+                                target = %addr_str,
+                                "DNS/socket lookup failed for peer target."
+                            );
                         }
                         rt_dial.lock().await.dialing_addrs.remove(&addr_str);
                     });
@@ -2270,6 +2333,14 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                                 }
                             }
                         };
+                        debug!(
+                            node_id = %guard.config.node_id,
+                            remote_peer = %peer_id.0,
+                            conn_id,
+                            is_inbound,
+                            replace,
+                            "Processed PeerConnected event."
+                        );
                         if replace {
                             guard.peers.insert(
                                 peer_id.clone(),
@@ -2343,6 +2414,13 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                             .peers
                             .get(&peer_id)
                             .is_some_and(|h| h.conn_id == conn_id);
+                        debug!(
+                            node_id = %guard.config.node_id,
+                            remote_peer = %peer_id.0,
+                            conn_id,
+                            should_remove,
+                            "Processed PeerDisconnected event."
+                        );
                         if should_remove {
                             guard.peers.remove(&peer_id);
                         }

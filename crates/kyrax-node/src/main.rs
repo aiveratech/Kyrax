@@ -46,6 +46,7 @@ fn main() {
 
     if !init_keys_only {
         tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
             .with_max_level(parse_tracing_level(&config.log_level))
             .init();
     }
@@ -165,9 +166,21 @@ fn main() {
 
     if let Err(err) = rt.block_on(run_node_daemon(config.clone(), serve_metrics)) {
         error!(
+            node_id = %config.node_id,
+            p2p_bind = %config.p2p_bind,
+            rpc_bind = %config.rpc_bind,
+            metrics_bind = ?config.metrics_bind,
             error = %err,
             consensus_status = %config.consensus_status(),
             "KYRAX node daemon exited with error (fail-closed)."
+        );
+        eprintln!(
+            "KYRAX node daemon exited with error (fail-closed) [node_id={} p2p={} rpc={} metrics={:?}]: {err} [status={}]",
+            config.node_id,
+            config.p2p_bind,
+            config.rpc_bind,
+            config.metrics_bind,
+            config.consensus_status()
         );
         std::process::exit(1);
     }
