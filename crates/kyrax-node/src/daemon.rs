@@ -347,6 +347,15 @@ fn load_finalized_blocks(
     chain_id: &ChainId,
     model: Option<&QuorumModel>,
 ) -> Result<BTreeMap<BlockHeight, FinalizedBlockRecord>, NodeError> {
+    if max_height > 0 && model.is_none() {
+        return Err(NodeError::StorageError(
+            "cannot validate persisted finalized blocks without a validator model/genesis configuration".into(),
+        ));
+    }
+
+    let model = model.ok_or_else(|| {
+        NodeError::StorageError("validator model unavailable for finalized block validation".into())
+    })?;
     let mut map = BTreeMap::new();
     for h in 1..=max_height {
         let bytes = store
@@ -367,11 +376,9 @@ fn load_finalized_blocks(
                 "inconsistent finalized block record at height {h}"
             )));
         }
-        if let Some(model) = model {
-            record.commit_qc.verify(chain_id, model).map_err(|e| {
-                NodeError::StorageError(format!("invalid finalized block QC at height {h}: {e}"))
-            })?;
-        }
+        record.commit_qc.verify(chain_id, model).map_err(|e| {
+            NodeError::StorageError(format!("invalid finalized block QC at height {h}: {e}"))
+        })?;
         map.insert(h, record);
     }
     Ok(map)
@@ -1854,14 +1861,23 @@ mod daemon_tests {
     }
 
     #[test]
-    fn missing_finalized_block_record_fails_closed() {
+    fn finalized_records_require_validator_model_before_any_record_is_loaded() {
         let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
         let store = InMemoryStorage::default();
 
         assert!(matches!(
             load_finalized_blocks(&store, 1, &chain_id, None),
             Err(NodeError::StorageError(message))
-                if message.contains("missing finalized block record")
+                if message.contains("without a validator model")
         ));
+    }
+
+    #[test]
+    fn empty_chain_can_start_without_validator_model() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let store = InMemoryStorage::default();
+
+        let loaded = load_finalized_blocks(&store, 0, &chain_id, None).unwrap();
+        assert!(loaded.is_empty());
     }
 }
