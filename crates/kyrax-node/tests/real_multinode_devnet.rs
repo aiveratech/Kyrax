@@ -266,9 +266,13 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
     // Scenarios 1, 2, 3, 4: Spawn kyrax-node-1..4, auto-discover 3 peers, finalize identical heights 1 & 2
     for (i, spec) in specs.iter().enumerate() {
         let boot = if i == 0 { "" } else { p2p[i - 1].as_str() };
-        guard
-            .children
-            .push(Some(spawn_node(bin, spec, &genesis_path, boot, &guard.root_dir)));
+        guard.children.push(Some(spawn_node(
+            bin,
+            spec,
+            &genesis_path,
+            boot,
+            &guard.root_dir,
+        )));
     }
 
     wait_until(
