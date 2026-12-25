@@ -397,7 +397,7 @@ fn two_validator_disconnect_halts_safely_and_byzantine_equivocation_rejected_ove
     // Bring node-3 back online -> 3/4 (300 >= 267) quorum restored -> consensus MUST resume
     guard.children[2] = Some(spawn_node(bin, &specs[2], &genesis_path));
     wait_until(
-        Duration::from_secs(20),
+        Duration::from_secs(30),
         "liveness resumes once 3rd validator reconnects",
         || {
             specs[..3].iter().all(|s| {

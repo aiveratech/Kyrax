@@ -25,7 +25,10 @@ use kyrax_network::{
     NetworkError, NetworkMessage, NoiseTcpConnection, NoiseTcpListener, PeerId, PeerRateLimiter,
     RateLimitPolicy, TransportConfig,
 };
-use kyrax_storage::{AtomicFileStorage, BatchOp, StorageBackend, StorageNamespace};
+use kyrax_storage::{
+    AtomicFileStorage, BatchOp, StorageBackend, StorageNamespace, CONSENSUS_HEIGHT_STATE_KEY,
+    VALIDATOR_WATERMARK_KEY,
+};
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256, Round};
 use kyrax_validator::{ValidatorError, ValidatorNode};
 use serde::{Deserialize, Serialize};
@@ -306,8 +309,12 @@ fn block_storage_key(height: BlockHeight) -> Vec<u8> {
 fn save_finalized_block(
     store: &mut AtomicFileStorage,
     record: &FinalizedBlockRecord,
+    next_height_state: &HeightConsensusState,
 ) -> Result<(), NodeError> {
     let encoded = bincode::serialize(record).map_err(|e| NodeError::StorageError(e.to_string()))?;
+    let next_height_bytes = next_height_state
+        .to_bytes()
+        .map_err(|e| NodeError::StorageError(e.to_string()))?;
     store
         .apply_batch(vec![
             BatchOp::Put {
@@ -324,6 +331,11 @@ fn save_finalized_block(
                 namespace: StorageNamespace::Metadata,
                 key: kyrax_storage::LATEST_STATE_ROOT_KEY.to_vec(),
                 value: record.block_hash.as_bytes().to_vec(),
+            },
+            BatchOp::Put {
+                namespace: StorageNamespace::ValidatorState,
+                key: CONSENSUS_HEIGHT_STATE_KEY.to_vec(),
+                value: next_height_bytes,
             },
         ])
         .map_err(|e| NodeError::StorageError(e.to_string()))
@@ -534,24 +546,52 @@ impl NodeRuntime {
             return;
         }
 
-        match self.validator.safe_sign_vote_persistent(
-            &mut self.store,
-            height,
-            round,
-            phase,
-            block_hash,
-        ) {
-            Ok(signed_vote) => {
-                self.signed_phases.insert((height, round, phase));
-                self.latest_own_signed_vote = Some(signed_vote.clone());
-                self.active_votes
-                    .insert((height, round, phase), signed_vote.clone());
-                if let Err(err) = self.hstate.record_vote(&model, signed_vote.clone()) {
+        match self
+            .validator
+            .prepare_safe_sign_vote(height, round, phase, block_hash)
+        {
+            Ok((signed_vote, candidate_watermark)) => {
+                let mut staged = self.hstate.clone();
+                if let Err(err) = staged.record_vote(&model, signed_vote.clone()) {
                     warn!(node_id = %self.config.node_id, error = %err, "Failed recording own signed vote.");
                 } else {
-                    match ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
-                        Ok(()) => self.broadcast(NetworkMessage::ConsensusVote(signed_vote)),
-                        Err(err) => self.halt_consensus(format!("persist local vote state: {err}")),
+                    let snapshot_result = staged
+                        .to_bytes()
+                        .map_err(|err| ValidatorError::PersistenceError(err.to_string()));
+                    let watermark_result = bincode::serialize(&candidate_watermark)
+                        .map_err(|err| ValidatorError::PersistenceError(err.to_string()));
+                    match (snapshot_result, watermark_result) {
+                        (Ok(snapshot), Ok(watermark)) => {
+                            match self.store.apply_batch(vec![
+                                BatchOp::Put {
+                                    namespace: StorageNamespace::ValidatorState,
+                                    key: CONSENSUS_HEIGHT_STATE_KEY.to_vec(),
+                                    value: snapshot,
+                                },
+                                BatchOp::Put {
+                                    namespace: StorageNamespace::ValidatorState,
+                                    key: VALIDATOR_WATERMARK_KEY.to_vec(),
+                                    value: watermark,
+                                },
+                            ]) {
+                                Ok(()) => {
+                                    self.hstate = staged;
+                                    self.validator
+                                        .install_signing_watermark(candidate_watermark);
+                                    self.signed_phases.insert((height, round, phase));
+                                    self.latest_own_signed_vote = Some(signed_vote.clone());
+                                    self.active_votes
+                                        .insert((height, round, phase), signed_vote.clone());
+                                    self.broadcast(NetworkMessage::ConsensusVote(signed_vote));
+                                }
+                                Err(err) => self.halt_consensus(format!(
+                                    "persist local vote state and watermark: {err}"
+                                )),
+                            }
+                        }
+                        (Err(err), _) | (_, Err(err)) => {
+                            self.halt_consensus(format!("serialize local vote state: {err}"));
+                        }
                     }
                 }
             }
@@ -604,7 +644,9 @@ impl NodeRuntime {
                         return;
                     }
                 },
-                Err(err) => debug!(node_id = %self.config.node_id, error = %err, "Buffered vote rejected on replay."),
+                Err(err) => {
+                    debug!(node_id = %self.config.node_id, error = %err, "Buffered vote rejected on replay.")
+                }
             }
         }
 
@@ -739,13 +781,17 @@ impl NodeRuntime {
             .build_and_sign_new_view(height, new_round, vcs, model)
         {
             self.sent_new_views.insert((height, new_round));
-            if self.hstate.apply_new_view(nv.clone(), model).is_ok() {
-                self.active_new_views
-                    .insert((height, new_round), nv.clone());
-                self.view_changes_total += 1;
-                self.timeout_driver.enter_round(new_round, now_ms());
-                match ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
-                    Ok(()) => self.broadcast(NetworkMessage::NewView(nv)),
+            let mut staged = self.hstate.clone();
+            if staged.apply_new_view(nv.clone(), model).is_ok() {
+                match ValidatorNode::save_height_state(&mut self.store, &staged) {
+                    Ok(()) => {
+                        self.hstate = staged;
+                        self.active_new_views
+                            .insert((height, new_round), nv.clone());
+                        self.view_changes_total += 1;
+                        self.timeout_driver.enter_round(new_round, now_ms());
+                        self.broadcast(NetworkMessage::NewView(nv));
+                    }
                     Err(err) => self.halt_consensus(format!("persist local NewView state: {err}")),
                 }
             }
@@ -767,7 +813,9 @@ impl NodeRuntime {
             block_hash,
             commit_qc: commit_qc.clone(),
         };
-        if let Err(err) = save_finalized_block(&mut self.store, &record) {
+        let next_height = height + 1;
+        let next_hstate = HeightConsensusState::new(self.config.chain_id.clone(), next_height);
+        if let Err(err) = save_finalized_block(&mut self.store, &record, &next_hstate) {
             self.halt_consensus(format!("persist finalized block: {err}"));
             return;
         }
@@ -775,16 +823,7 @@ impl NodeRuntime {
         self.finalized_height = height;
         self.last_finalized_at_ms = now_ms();
 
-        if broadcast_sync {
-            self.broadcast(NetworkMessage::SyncResponse {
-                height,
-                block_hash,
-                commit_qc,
-            });
-        }
-
-        let next_height = height + 1;
-        self.hstate = HeightConsensusState::new(self.config.chain_id.clone(), next_height);
+        self.hstate = next_hstate;
         self.timeout_driver
             .enter_round(0, self.last_finalized_at_ms);
         self.future_buf.prune_below(next_height, 0);
@@ -796,9 +835,12 @@ impl NodeRuntime {
         self.sent_view_changes.retain(|(h, _)| *h >= next_height);
         self.sent_new_views.retain(|(h, _)| *h >= next_height);
         self.active_new_views.retain(|(h, _), _| *h >= next_height);
-        if let Err(err) = ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
-            self.halt_consensus(format!("persist next-height state after finalization: {err}"));
-            return;
+        if broadcast_sync {
+            self.broadcast(NetworkMessage::SyncResponse {
+                height,
+                block_hash,
+                commit_qc,
+            });
         }
 
         info!(
@@ -971,10 +1013,14 @@ impl NodeRuntime {
                     return;
                 }
 
-                match self.hstate.record_vote(&model, vote) {
+                let mut staged = self.hstate.clone();
+                match staged.record_vote(&model, vote) {
                     Ok(()) => {
-                        if let Err(err) = ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
+                        if let Err(err) = ValidatorNode::save_height_state(&mut self.store, &staged)
+                        {
                             self.halt_consensus(format!("persist inbound vote state: {err}"));
+                        } else {
+                            self.hstate = staged;
                         }
                     }
                     Err(_) => {
@@ -1022,16 +1068,18 @@ impl NodeRuntime {
                     self.rejected_stale_messages += 1;
                     return;
                 }
-                if nv.message.height == self.hstate.height
-                    && self.hstate.apply_new_view(nv.clone(), &model).is_ok()
+                let mut staged = self.hstate.clone();
+                if nv.message.height == staged.height
+                    && staged.apply_new_view(nv.clone(), &model).is_ok()
                 {
                     let new_r = nv.message.new_round;
-                    self.active_new_views.insert((nv.message.height, new_r), nv);
-                    self.view_changes_total += 1;
-                    self.timeout_driver
-                        .enter_round(self.hstate.current_round, now_ms());
-                    if let Err(err) = ValidatorNode::save_height_state(&mut self.store, &self.hstate) {
+                    if let Err(err) = ValidatorNode::save_height_state(&mut self.store, &staged) {
                         self.halt_consensus(format!("persist inbound NewView state: {err}"));
+                    } else {
+                        self.hstate = staged;
+                        self.active_new_views.insert((nv.message.height, new_r), nv);
+                        self.view_changes_total += 1;
+                        self.timeout_driver.enter_round(new_r, now_ms());
                     }
                 }
             }

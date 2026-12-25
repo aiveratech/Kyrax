@@ -29,7 +29,6 @@ bincode = "1.3"
 
 # Error handling
 thiserror = "1.0"
-anyhow = "1.0"
 
 # Audited Cryptography Standards (No custom crypto)
 sha2 = "0.10"

@@ -234,6 +234,27 @@ impl ValidatorNode {
         Ok(signed)
     }
 
+    /// Prepares a write-before-sign vote without persisting or mutating the local watermark.
+    /// The caller must persist the returned candidate watermark and the consensus snapshot
+    /// in one atomic batch, then install the watermark with `install_signing_watermark`.
+    pub fn prepare_safe_sign_vote(
+        &mut self,
+        height: BlockHeight,
+        round: Round,
+        phase: VotePhase,
+        block_hash: Hash256,
+    ) -> Result<(SignedConsensusVote, SigningWatermark), ValidatorError> {
+        let mut candidate = self.watermark;
+        candidate.check_and_advance(height, round, phase, block_hash)?;
+        let signed = self.build_and_sign_vote(height, round, phase, block_hash)?;
+        Ok((signed, candidate))
+    }
+
+    /// Installs a previously durable staged signing watermark into local state.
+    pub fn install_signing_watermark(&mut self, candidate: SigningWatermark) {
+        self.watermark = candidate;
+    }
+
     /// Signs a `BlockProposal` via `KeyManager` without exposing raw private key material.
     pub fn sign_proposal(
         &self,

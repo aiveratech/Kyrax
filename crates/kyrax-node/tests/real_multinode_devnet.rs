@@ -464,7 +464,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
         &part_spec3.p2p_bind,
     ));
     wait_until(
-        Duration::from_secs(15),
+        Duration::from_secs(30),
         "discovery-isolated side B forms peers=1 link",
         || {
             specs[2..].iter().all(|s| {

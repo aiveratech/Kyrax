@@ -9,6 +9,5 @@ description = "KYRAX independent ledger, Merkle root computation, and chain vali
 kyrax-types.workspace = true
 kyrax-cryptography.workspace = true
 kyrax-core.workspace = true
-kyrax-execution.workspace = true
 serde.workspace = true
 thiserror.workspace = true

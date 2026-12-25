@@ -14,8 +14,6 @@ kyrax-types.workspace = true
 kyrax-cryptography.workspace = true
 kyrax-core.workspace = true
 kyrax-storage.workspace = true
-kyrax-execution.workspace = true
-kyrax-ledger.workspace = true
 kyrax-consensus.workspace = true
 kyrax-network.workspace = true
 kyrax-validator.workspace = true
@@ -29,3 +27,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+kyrax-execution.workspace = true
+kyrax-ledger.workspace = true

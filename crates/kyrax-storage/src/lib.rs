@@ -192,9 +192,9 @@ impl AtomicFileStorage {
         drop(file);
 
         fs::rename(&tmp_path, &self.path).map_err(|e| StorageError::Io(e.to_string()))?;
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        let dir = File::open(parent).map_err(|e| StorageError::Io(e.to_string()))?;
+        dir.sync_all()
+            .map_err(|e| StorageError::Io(e.to_string()))?;
         Ok(())
     }
 }
