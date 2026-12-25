@@ -48,12 +48,19 @@ jobs:
           set -o pipefail
           cargo test --workspace --all-features --no-run 2>&1 | tee ci-logs/compile-tests.log
 
-      - name: Run workspace unit, binary, and doc tests
+      - name: Run workspace unit and binary tests
         id: unit_tests
         if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
         run: |
           set -o pipefail
-          cargo test --workspace --all-features --lib --bins --doc 2>&1 | tee ci-logs/unit-tests.log
+          cargo test --workspace --all-features --lib --bins 2>&1 | tee ci-logs/unit-tests.log
+
+      - name: Run workspace doc tests
+        id: doc_tests
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test --workspace --all-features --doc 2>&1 | tee ci-logs/doc-tests.log
 
       - name: Run end_to_end integration test
         id: end_to_end
