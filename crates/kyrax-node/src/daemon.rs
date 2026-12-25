@@ -2709,7 +2709,9 @@ mod daemon_tests {
     #[test]
     fn cross_round_lock_finalizes_syncs_and_reloads_with_origin_header() {
         let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
-        let keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate()).collect();
+        let keys: Vec<KeyPair> = (0..4)
+            .map(|i| KeyPair::from_seed_bytes([i as u8; 32]))
+            .collect();
         let model = QuorumModel::new(
             keys.iter()
                 .map(|kp| ValidatorInfo {
@@ -3146,7 +3148,7 @@ mod daemon_tests {
         let (mut runtime, dir) = build_test_runtime(
             "recover_locked_hdr",
             chain_id.clone(),
-            keys[3].clone(),
+            KeyPair::from_seed_bytes([3u8; 32]),
             Some(model.clone()),
             0,
         );
