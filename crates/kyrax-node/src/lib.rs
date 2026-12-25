@@ -14,7 +14,7 @@ pub mod metrics;
 pub use metrics::NodeMetrics;
 
 use kyrax_consensus::{QuorumModel, ValidatorInfo, CONSENSUS_MATURITY_STATUS};
-use kyrax_cryptography::KeyPair;
+use kyrax_cryptography::{sha256_domain, KeyPair};
 use kyrax_storage::AtomicFileStorage;
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256};
 use kyrax_validator::{
@@ -329,7 +329,8 @@ impl GenesisConfig {
                     v.id
                 )));
             }
-            if !seen_addrs.insert(&v.address) {
+            let normalized_addr = format!("kyx1_{}", hex_part.to_ascii_lowercase());
+            if !seen_addrs.insert(normalized_addr) {
                 return Err(NodeError::InvalidGenesis(format!(
                     "duplicate validator address: {}",
                     v.address
@@ -375,6 +376,22 @@ impl GenesisConfig {
             });
         }
         QuorumModel::new(infos).map_err(|e| NodeError::InvalidGenesis(e.to_string()))
+    }
+
+    /// Computes a canonical genesis hash independent of validator ordering and hex casing.
+    pub fn canonical_genesis_hash(&self) -> Result<String, NodeError> {
+        self.validate()?;
+        let mut normalized = self.clone();
+        for v in &mut normalized.validators {
+            let hex_part = v.address.strip_prefix("kyx1_").unwrap_or(&v.address);
+            v.address = format!("kyx1_{}", hex_part.to_ascii_lowercase());
+        }
+        normalized
+            .validators
+            .sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.id.cmp(&b.id)));
+        let bytes =
+            bincode::serialize(&normalized).map_err(|e| NodeError::InvalidGenesis(e.to_string()))?;
+        Ok(sha256_domain(b"KYRAX_GENESIS_V1", &bytes).to_string())
     }
 }
 

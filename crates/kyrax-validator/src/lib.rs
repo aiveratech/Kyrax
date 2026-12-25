@@ -16,6 +16,7 @@ pub use key_manager::{
     KeyBackendKind, KeyManager,
 };
 
+use bincode::Options;
 use kyrax_consensus::{
     select_highest_qc, BlockProposal, ConsensusVote, HeightConsensusState, NewViewMessage,
     QuorumCertificate, QuorumModel, SignedConsensusVote, SignedNewView, SignedProposal,
@@ -93,8 +94,14 @@ impl SigningWatermark {
             .get(StorageNamespace::ValidatorState, VALIDATOR_WATERMARK_KEY)
             .map_err(|e| ValidatorError::PersistenceError(e.to_string()))?
         {
-            Some(bytes) => bincode::deserialize(&bytes)
-                .map_err(|e| ValidatorError::PersistenceError(e.to_string())),
+            Some(bytes) => {
+                const MAX_WATERMARK_BYTES: u64 = 4096;
+                bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .with_limit(MAX_WATERMARK_BYTES)
+                    .deserialize(&bytes)
+                    .map_err(|e| ValidatorError::PersistenceError(e.to_string()))
+            }
             None => Ok(Self::default()),
         }
     }

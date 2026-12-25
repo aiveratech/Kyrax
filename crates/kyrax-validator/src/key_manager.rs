@@ -255,8 +255,13 @@ impl KeyManager for ExternalHsmKeyManager {
 fn verify_key_file_permissions(path: &Path) -> Result<(), ValidatorError> {
     #[cfg(unix)]
     {
-        let meta =
-            fs::metadata(path).map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(ValidatorError::KeyManagerError(
+                "validator key path must not be a symlink".into(),
+            ));
+        }
         let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
             return Err(ValidatorError::InsecureKeyPermissions(mode & 0o777));
@@ -282,32 +287,39 @@ fn write_key_file_atomic(path: &Path, seed: &[u8; SEED_LEN]) -> Result<(), Valid
     let tmp_path = parent.join(tmp_name);
 
     let checksum = Sha256::digest(seed);
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
+    let write_result = (|| -> Result<(), ValidatorError> {
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
 
-    let mut file = options
-        .open(&tmp_path)
-        .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        let perms = fs::Permissions::from_mode(0o600);
-        file.set_permissions(perms)
+        let mut file = options
+            .open(&tmp_path)
             .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            let perms = fs::Permissions::from_mode(0o600);
+            file.set_permissions(perms)
+                .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        }
+
+        file.write_all(KEY_FILE_MAGIC)
+            .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        file.write_all(&checksum)
+            .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        file.write_all(seed)
+            .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        drop(file);
+
+        fs::rename(&tmp_path, path).map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-
-    file.write_all(KEY_FILE_MAGIC)
-        .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
-    file.write_all(&checksum)
-        .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
-    file.write_all(seed)
-        .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
-    drop(file);
-
-    fs::rename(&tmp_path, path).map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
     }

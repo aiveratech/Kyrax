@@ -8,6 +8,7 @@
 //!
 //! NOTE: High-throughput embedded engines (RocksDB vs redb) remain planned for later phases.
 
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -15,6 +16,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub const LATEST_HEIGHT_KEY: &[u8] = b"meta:latest_height";
 pub const LATEST_STATE_ROOT_KEY: &[u8] = b"meta:latest_state_root";
@@ -24,6 +28,7 @@ pub const CONSENSUS_HEADER_META_KEY: &[u8] = b"consensus:header_meta";
 
 const FILE_MAGIC: &[u8; 8] = b"KYXSTG01";
 const CHECKSUM_LEN: usize = 32;
+const MAX_STORAGE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Logical namespace separating block, transaction index, state, and metadata keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -147,8 +152,16 @@ impl AtomicFileStorage {
             return Err(StorageError::Corruption);
         }
 
+        if payload.len() as u64 > MAX_STORAGE_SNAPSHOT_BYTES {
+            return Err(StorageError::Corruption);
+        }
+
         let entries: BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>> =
-            bincode::deserialize(payload).map_err(|_| StorageError::Corruption)?;
+            bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .with_limit(MAX_STORAGE_SNAPSHOT_BYTES)
+                .deserialize(payload)
+                .map_err(|_| StorageError::Corruption)?;
 
         Ok(Self { path, entries })
     }
@@ -177,23 +190,36 @@ impl AtomicFileStorage {
         );
         let tmp_path = parent.join(tmp_name);
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        file.write_all(FILE_MAGIC)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        file.write_all(&checksum)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        file.write_all(&payload)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        drop(file);
+        let write_result = (|| -> Result<(), StorageError> {
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
 
-        fs::rename(&tmp_path, &self.path).map_err(|e| StorageError::Io(e.to_string()))?;
+            let mut file = opts
+                .open(&tmp_path)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+
+            file.write_all(FILE_MAGIC)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            file.write_all(&checksum)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            file.write_all(&payload)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            drop(file);
+
+            fs::rename(&tmp_path, &self.path).map_err(|e| StorageError::Io(e.to_string()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         let dir = File::open(parent).map_err(|e| StorageError::Io(e.to_string()))?;
         dir.sync_all()
             .map_err(|e| StorageError::Io(e.to_string()))?;

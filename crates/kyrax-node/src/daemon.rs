@@ -15,6 +15,7 @@ use crate::{
     bootstrap_node, GenesisConfig, GenesisValidator, NodeConfig, NodeError, NodeMetrics,
     DEFAULT_VALIDATOR_KEY_FILE,
 };
+use bincode::Options;
 use kyrax_consensus::{
     HeightConsensusState, QuorumCertificate, QuorumModel, RoundTimeoutDriver, SignedConsensusVote,
     SignedNewView, SignedProposal, SignedViewChange, VotePhase, CONSENSUS_MATURITY_STATUS,
@@ -57,6 +58,8 @@ const MAX_VIEW_CHANGE_SLOTS: usize = 64;
 const MAX_ACTIVE_PROPOSALS: usize = 128;
 const MAX_FUTURE_HEADERS: usize = 128;
 const MAX_FUTURE_ROUND_LOOKAHEAD: Round = 16;
+const MAX_HEADER_META_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FINALIZED_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 
 fn effective_p2p_advertise_addr(config: &NodeConfig, listen_addr: SocketAddr) -> Option<String> {
     if let Some(adv) = &config.p2p_advertise_addr {
@@ -270,11 +273,13 @@ pub fn load_or_create_p2p_identity(path: &Path) -> Result<P2pStaticIdentity, Nod
 fn verify_p2p_key_permissions(path: &Path) -> Result<(), NodeError> {
     #[cfg(unix)]
     {
-        let mode = fs::metadata(path)
-            .map_err(|e| NodeError::RuntimeError(e.to_string()))?
-            .permissions()
-            .mode()
-            & 0o777;
+        let meta = fs::symlink_metadata(path).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(NodeError::RuntimeError(
+                "p2p_static.key path must not be a symlink".into(),
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
         if mode != 0o600 {
             return Err(NodeError::RuntimeError(format!(
                 "insecure p2p_static.key permissions ({mode:#o}); expected 0o600"
@@ -296,37 +301,45 @@ fn write_p2p_key_atomic(path: &Path, body: &[u8]) -> Result<(), NodeError> {
     fs::create_dir_all(parent).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
 
     let tmp_name = format!(
-        ".{}.tmp",
+        ".{}.tmp.{}",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("p2p_static")
+            .unwrap_or("p2p_static"),
+        std::process::id()
     );
     let tmp_path = parent.join(tmp_name);
     let checksum = Sha256::digest(body);
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
+    let write_result = (|| -> Result<(), NodeError> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
 
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
-    file.write_all(P2P_KEY_MAGIC)
-        .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
-    file.write_all(&checksum)
-        .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
-    file.write_all(body)
-        .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
-    drop(file);
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
 
-    #[cfg(unix)]
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        file.write_all(P2P_KEY_MAGIC)
+            .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        file.write_all(&checksum)
+            .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        file.write_all(body)
+            .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        drop(file);
 
-    fs::rename(&tmp_path, path).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        fs::rename(&tmp_path, path).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     let dir = File::open(parent).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
     dir.sync_all()
         .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
@@ -436,8 +449,11 @@ fn load_verified_headers(
         }
         return Ok(BTreeMap::new());
     };
-    let entries: BTreeMap<Hash256, VerifiedBlockHeader> =
-        bincode::deserialize(&bytes).map_err(|e| NodeError::ValidatorInitError(e.to_string()))?;
+    let entries: BTreeMap<Hash256, VerifiedBlockHeader> = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_HEADER_META_BYTES)
+        .deserialize(&bytes)
+        .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?;
     if entries.is_empty() {
         if locked_hash.is_some() {
             return Err(NodeError::ValidatorInitError(format!(
@@ -574,8 +590,11 @@ fn load_finalized_blocks(
             .ok_or_else(|| {
                 NodeError::StorageError(format!("missing finalized block record at height {h}"))
             })?;
-        let record: FinalizedBlockRecord =
-            bincode::deserialize(&bytes).map_err(|e| NodeError::StorageError(e.to_string()))?;
+        let record: FinalizedBlockRecord = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_FINALIZED_BLOCK_BYTES)
+            .deserialize(&bytes)
+            .map_err(|e| NodeError::StorageError(e.to_string()))?;
         let expected_proposer = model
             .select_proposer_round_robin(h, record.header_round)
             .map_err(|e| {
@@ -1148,6 +1167,18 @@ impl NodeRuntime {
         }
     }
 
+    fn prune_round_state_at_height(&mut self, height: BlockHeight, new_round: Round) {
+        self.view_change_pool
+            .retain(|(h, r), _| *h > height || (*h == height && *r > new_round));
+        self.active_new_views
+            .retain(|(h, r), _| *h > height || (*h == height && *r >= new_round));
+        self.sent_view_changes
+            .retain(|(h, r)| *h > height || (*h == height && *r >= new_round));
+        self.sent_new_views
+            .retain(|(h, r)| *h > height || (*h == height && *r >= new_round));
+        self.future_buf.prune_below(height, new_round);
+    }
+
     fn try_emit_new_view(&mut self, height: BlockHeight, new_round: Round, model: &QuorumModel) {
         if self.halted_reason.is_some() || self.sent_new_views.contains(&(height, new_round)) {
             return;
@@ -1186,6 +1217,7 @@ impl NodeRuntime {
                     Ok(()) => {
                         self.sent_new_views.insert((height, new_round));
                         self.hstate = staged;
+                        self.prune_round_state_at_height(height, new_round);
                         self.active_new_views
                             .insert((height, new_round), nv.clone());
                         self.view_changes_total += 1;
@@ -1560,6 +1592,18 @@ impl NodeRuntime {
                         .verified_headers
                         .insert((h, bh), header.clone())
                         .is_none();
+                    if let Some((existing, _)) = self.active_proposals.get(&(h, r)) {
+                        if existing.proposal.block_hash != bh {
+                            warn!(
+                                node_id = %self.config.node_id,
+                                height = h,
+                                round = r,
+                                existing_hash = %existing.proposal.block_hash,
+                                incoming_hash = %bh,
+                                "Conflicting block proposal observed for active (height, round)."
+                            );
+                        }
+                    }
                     self.active_proposals.insert((h, r), (prop, header));
                     if is_new && self.signed_phases.contains(&(h, r, VotePhase::Prepare)) {
                         if let Err(err) = save_height_state_and_headers(
@@ -1581,6 +1625,18 @@ impl NodeRuntime {
                     && self.verified_headers.len() < MAX_FUTURE_HEADERS
                 {
                     let bh = prop.proposal.block_hash;
+                    if let Some((existing, _)) = self.active_proposals.get(&(h, r)) {
+                        if existing.proposal.block_hash != bh {
+                            warn!(
+                                node_id = %self.config.node_id,
+                                height = h,
+                                round = r,
+                                existing_hash = %existing.proposal.block_hash,
+                                incoming_hash = %bh,
+                                "Conflicting future block proposal observed for (height, round)."
+                            );
+                        }
+                    }
                     self.verified_headers.insert((h, bh), header.clone());
                     self.active_proposals.insert((h, r), (prop, header));
                 }
@@ -1642,10 +1698,6 @@ impl NodeRuntime {
                 let Some(model) = self.model.clone() else {
                     return;
                 };
-                if vc.verify(&self.config.chain_id, &model).is_err() {
-                    self.rejected_invalid_messages += 1;
-                    return;
-                }
                 let vh = vc.message.height;
                 let vr = vc.message.new_round;
                 if vh < self.hstate.height
@@ -1654,51 +1706,56 @@ impl NodeRuntime {
                     self.rejected_stale_messages += 1;
                     return;
                 }
-                if vh == self.hstate.height {
-                    if vr
-                        > self
-                            .hstate
-                            .current_round
-                            .saturating_add(MAX_FUTURE_ROUND_LOOKAHEAD)
-                    {
-                        self.rejected_invalid_messages += 1;
-                        return;
-                    }
-                    let slot = (vh, vr);
-                    if !self.view_change_pool.contains_key(&slot)
-                        && self.view_change_pool.len() >= MAX_VIEW_CHANGE_SLOTS
-                    {
-                        self.rejected_invalid_messages += 1;
-                        return;
-                    }
-                    let sender = vc.message.sender;
-                    self.view_change_pool
-                        .entry(slot)
-                        .or_default()
-                        .insert(sender, vc);
-                    self.try_emit_new_view(vh, vr, &model);
+                if vh != self.hstate.height {
+                    return;
                 }
+                let max_round = self
+                    .hstate
+                    .current_round
+                    .saturating_add(MAX_FUTURE_ROUND_LOOKAHEAD);
+                if vr > max_round {
+                    self.rejected_invalid_messages += 1;
+                    return;
+                }
+                let slot = (vh, vr);
+                if !self.view_change_pool.contains_key(&slot)
+                    && self.view_change_pool.len() >= MAX_VIEW_CHANGE_SLOTS
+                {
+                    self.rejected_invalid_messages += 1;
+                    return;
+                }
+                if vc.verify(&self.config.chain_id, &model).is_err() {
+                    self.rejected_invalid_messages += 1;
+                    return;
+                }
+                let sender = vc.message.sender;
+                self.view_change_pool
+                    .entry(slot)
+                    .or_default()
+                    .insert(sender, vc);
+                self.try_emit_new_view(vh, vr, &model);
             }
             NetworkMessage::NewView(nv) => {
                 let Some(model) = self.model.clone() else {
                     return;
                 };
-                if nv.verify(&self.config.chain_id, &model).is_err() {
-                    self.rejected_invalid_messages += 1;
-                    return;
-                }
-                if nv.message.height < self.hstate.height
-                    || (nv.message.height == self.hstate.height
-                        && nv.message.new_round <= self.hstate.current_round)
+                let nh = nv.message.height;
+                let new_r = nv.message.new_round;
+                if nh < self.hstate.height
+                    || (nh == self.hstate.height && new_r <= self.hstate.current_round)
                 {
                     self.rejected_stale_messages += 1;
                     return;
                 }
+                if nh != self.hstate.height {
+                    return;
+                }
+                if nv.verify(&self.config.chain_id, &model).is_err() {
+                    self.rejected_invalid_messages += 1;
+                    return;
+                }
                 let mut staged = self.hstate.clone();
-                if nv.message.height == staged.height
-                    && staged.apply_new_view(nv.clone(), &model).is_ok()
-                {
-                    let new_r = nv.message.new_round;
+                if staged.apply_new_view(nv.clone(), &model).is_ok() {
                     if let Err(err) = save_height_state_and_headers(
                         &mut self.store,
                         &staged,
@@ -1707,7 +1764,8 @@ impl NodeRuntime {
                         self.halt_consensus(format!("persist inbound NewView state: {err}"));
                     } else {
                         self.hstate = staged;
-                        self.active_new_views.insert((nv.message.height, new_r), nv);
+                        self.prune_round_state_at_height(nh, new_r);
+                        self.active_new_views.insert((nh, new_r), nv);
                         self.view_changes_total += 1;
                         self.timeout_driver.enter_round(new_r, now_ms());
                     }
@@ -1960,9 +2018,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                 }
                 let vals = genesis.validators.clone();
                 let block_time_ms = genesis.target_block_time_ms;
-                let genesis_bytes = bincode::serialize(&genesis)
-                    .map_err(|e| NodeError::InvalidGenesis(e.to_string()))?;
-                let hash_hex = sha256_domain(b"KYRAX_GENESIS_V1", &genesis_bytes).to_string();
+                let hash_hex = genesis.canonical_genesis_hash()?;
                 if block_time_ms != cfg.block_interval_ms {
                     warn!(
                         node_id = %cfg.node_id,
