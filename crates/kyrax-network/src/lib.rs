@@ -56,6 +56,9 @@ pub enum NetworkMessage {
     },
     SyncResponse {
         height: BlockHeight,
+        prev_block_hash: Hash256,
+        round: Round,
+        proposer: kyrax_types::Address,
         block_hash: Hash256,
         commit_qc: QuorumCertificate,
     },
