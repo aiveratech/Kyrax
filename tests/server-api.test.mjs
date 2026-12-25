@@ -463,6 +463,18 @@ test('Verified LIVE_LOCAL_DEVNET keeps unavailable fields null, handles disconne
   assert.equal(fallbackNet.data.targetBlockTimeMs, 2400);
   assert.equal(fallbackNet.data.targetBlockTimeSource, 'devnet/genesis.example.json');
 
+  // Internal node RPC URLs must not be leaked in public portal JSON responses
+  const healthLive = await (await fetch(`${portal.baseUrl}/api/v1/health`)).json();
+  assert.equal(healthLive.data.connectedRpc, undefined);
+  assert.equal(healthLive.data.nodeId, 'kyrax-node-1');
+  const peersLive = await (await fetch(`${portal.baseUrl}/api/v1/peers`)).json();
+  assert.equal(peersLive.data.rpcSource, undefined);
+  assert.equal(peersLive.data.nodeId, 'kyrax-node-1');
+  const metricsLive = await (await fetch(`${portal.baseUrl}/api/v1/metrics`)).json();
+  assert.equal(metricsLive.data.rpcSource, undefined);
+  assert.equal(metricsLive.data.nodeId, 'kyrax-node-1');
+  assert.ok(!net.data.rustToolchainNote.includes('http://'));
+
   // Halted node reports 503 honestly while remaining LIVE_LOCAL_DEVNET
   halted = true;
   const haltedHealth = await fetch(`${portal.baseUrl}/api/v1/health`);
@@ -661,4 +673,36 @@ test('Bearer token auth, CORS origin checks, and rate limiting protect /api/*', 
   assert.equal(limitedGet.status, 429);
   assert.ok(Number(limitedGet.headers.get('retry-after')) >= 1);
   assert.equal((await limitedGet.json()).errorCode, 'RATE_LIMITED');
+
+  // Spoofing X-Forwarded-For must NOT bypass rate limiting when KYRAX_TRUST_PROXY is unset
+  const spoofedXff = await fetch(`${rlPortal.baseUrl}/api/v1/health`, {
+    headers: { 'X-Forwarded-For': '203.0.113.99' },
+  });
+  assert.equal(spoofedXff.status, 429);
+
+  // Placeholder APP_URL (e.g. "MY_APP_URL" from .env.example) must not break same-origin POSTs
+  const appUrlPortal = await startPortal({ APP_URL: 'MY_APP_URL' });
+  t.after(() => appUrlPortal.stop());
+  const okWithPlaceholder = await fetch(`${appUrlPortal.baseUrl}/api/v1/consensus/simulate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: appUrlPortal.baseUrl,
+    },
+    body: JSON.stringify({ scenarioId: 'normal', totalValidators: 4 }),
+  });
+  assert.equal(okWithPlaceholder.status, 200);
+  const blockedCrossWithPlaceholder = await fetch(
+    `${appUrlPortal.baseUrl}/api/v1/consensus/simulate`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+        'X-Forwarded-Host': 'evil.example',
+      },
+      body: JSON.stringify({ scenarioId: 'normal', totalValidators: 4 }),
+    }
+  );
+  assert.equal(blockedCrossWithPlaceholder.status, 403);
 });

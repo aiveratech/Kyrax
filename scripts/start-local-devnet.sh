@@ -83,17 +83,24 @@ start_nodes() {
       "${BIN_PATH}" --init-keys-only > "${RUNTIME_DIR}/identities/${nid}.json"
   done
 
+  local block_time_ms="${KYRAX_TARGET_BLOCK_TIME_MS:-${KYRAX_BLOCK_INTERVAL_MS:-400}}"
+  if ! [[ "${block_time_ms}" =~ ^[0-9]+$ ]] || [ "${block_time_ms}" -lt 250 ]; then
+    echo "ERROR: target_block_time_ms must be an integer >= 250, got '${block_time_ms}'" >&2
+    exit 1
+  fi
+
   node -e "
     const fs = require('fs');
     const dir = process.argv[1];
     const chainId = process.argv[2];
+    const targetBlockTimeMs = Number(process.argv[3]);
     const ids = ['kyrax-node-1','kyrax-node-2','kyrax-node-3','kyrax-node-4'];
     const validators = ids.map(id => {
       const s = JSON.parse(fs.readFileSync(dir + '/identities/' + id + '.json', 'utf8'));
       return { id: s.node_id, address: s.validator_address, voting_power: 100 };
     });
-    fs.writeFileSync(dir + '/genesis.json', JSON.stringify({ chain_id: chainId, target_block_time_ms: 400, validators }, null, 2));
-  " "${RUNTIME_DIR}" "${CHAIN_ID}"
+    fs.writeFileSync(dir + '/genesis.json', JSON.stringify({ chain_id: chainId, target_block_time_ms: targetBlockTimeMs, validators }, null, 2));
+  " "${RUNTIME_DIR}" "${CHAIN_ID}" "${block_time_ms}"
 
   for i in 0 1 2 3; do
     local idx=$((i+1))
@@ -121,7 +128,7 @@ start_nodes() {
       KYRAX_SERVE_METRICS="1" \
       KYRAX_BOOTSTRAP_PEERS="${boot}" \
       KYRAX_GENESIS_FILE="${RUNTIME_DIR}/genesis.json" \
-      KYRAX_BLOCK_INTERVAL_MS="250" \
+      KYRAX_BLOCK_INTERVAL_MS="${block_time_ms}" \
       KYRAX_ROUND_TIMEOUT_MS="1500" \
       KYRAX_LOG_LEVEL="info" \
       "${extra_env[@]}" \

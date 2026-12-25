@@ -168,11 +168,12 @@ impl AtomicFileStorage {
         fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
 
         let tmp_name = format!(
-            ".{}.tmp",
+            ".{}.tmp.{}",
             self.path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("kyrax_store")
+                .unwrap_or("kyrax_store"),
+            std::process::id()
         );
         let tmp_path = parent.join(tmp_name);
 

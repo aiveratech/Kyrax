@@ -273,10 +273,11 @@ fn write_key_file_atomic(path: &Path, seed: &[u8; SEED_LEN]) -> Result<(), Valid
     fs::create_dir_all(parent).map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
 
     let tmp_name = format!(
-        ".{}.key.tmp",
+        ".{}.key.tmp.{}",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("validator")
+            .unwrap_or("validator"),
+        std::process::id()
     );
     let tmp_path = parent.join(tmp_name);
 

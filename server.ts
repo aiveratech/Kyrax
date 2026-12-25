@@ -649,7 +649,10 @@ function runConsensusSimulation(
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  const trustProxyEnabled =
+    process.env.KYRAX_TRUST_PROXY === '1' ||
+    process.env.KYRAX_TRUST_PROXY?.toLowerCase() === 'true';
+  app.set('trust proxy', trustProxyEnabled ? 1 : false);
 
   const apiBuckets = new Map<string, { count: number; resetAt: number }>();
   const simBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -663,7 +666,15 @@ async function startServer() {
     const now = Date.now();
     const cur = buckets.get(key);
     if (!cur || cur.resetAt <= now) {
-      if (buckets.size > 4096) buckets.clear();
+      if (buckets.size >= 4096) {
+        for (const [k, v] of buckets) {
+          if (v.resetAt <= now) buckets.delete(k);
+        }
+        if (buckets.size >= 4096) {
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey !== undefined) buckets.delete(oldestKey);
+        }
+      }
       buckets.set(key, { count: 1, resetAt: now + windowMs });
       return { allowed: true, retryAfterSec: 0 };
     }
@@ -698,8 +709,18 @@ async function startServer() {
     if (originHeader && req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
       try {
         const originHost = new URL(originHeader).host;
-        const expectedHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
-        const appUrlHost = process.env.APP_URL ? new URL(process.env.APP_URL).host : '';
+        const rawHost = trustProxyEnabled
+          ? req.get('x-forwarded-host') || req.get('host') || ''
+          : req.get('host') || '';
+        const expectedHost = rawHost.split(',')[0].trim();
+        let appUrlHost = '';
+        if (process.env.APP_URL) {
+          try {
+            appUrlHost = new URL(process.env.APP_URL).host;
+          } catch {
+            // Ignore placeholder or malformed APP_URL values; Origin header is still strictly enforced
+          }
+        }
         if (originHost !== expectedHost && (!appUrlHost || originHost !== appUrlHost)) {
           res.status(403).json({
             errorCode: 'CORS_ORIGIN_FORBIDDEN',
@@ -783,7 +804,6 @@ async function startServer() {
             service: 'kyrax-portal-live-devnet-proxy',
             phase: 'MULTI_PROCESS_LOCAL_DEVNET',
             rustNodeConnected: true,
-            connectedRpc: live.url,
             nodeId: live.payload.node_id,
             finalizedHeight: live.payload.finalized_height,
             connectedPeers: live.payload.connected_peers,
@@ -835,8 +855,8 @@ async function startServer() {
         pendingTransactions: 0,
         finalizedHeight: live.payload.finalized_height,
         rustToolchainNote: live.payload.halted
-          ? `Canlı Rust RPC bağlı (${live.url}), ancak node güvenlik durdurmasında (halted): ${live.payload.halted_reason ?? 'bilinmeyen hata'}.`
-          : `Canlı Rust RPC bağlı (${live.url}); ${live.payload.connected_peers} Noise XX peer aktif.`,
+          ? `Canlı Rust RPC bağlı (${live.payload.node_id}), ancak node güvenlik durdurmasında (halted): ${live.payload.halted_reason ?? 'bilinmeyen hata'}.`
+          : `Canlı Rust RPC bağlı (${live.payload.node_id}); ${live.payload.connected_peers} Noise XX peer aktif.`,
       };
       res.json(envelope(overview, 'LIVE_LOCAL_DEVNET'));
       return;
@@ -1010,7 +1030,7 @@ async function startServer() {
     if (live) {
       const peers = await fetchNodeJson<RustPeersResponse>(live.url, '/api/v1/peers');
       if (peers) {
-        res.json(envelope({ connected: true, rpcSource: live.url, ...peers }, 'LIVE_LOCAL_DEVNET'));
+        res.json(envelope({ connected: true, nodeId: live.payload.node_id, ...peers }, 'LIVE_LOCAL_DEVNET'));
         return;
       }
     }
@@ -1123,7 +1143,7 @@ async function startServer() {
             targetBlockTimeMs: blockTime.ms,
             targetBlockTimeSource: blockTime.source,
             consensusMaturity: live.payload.consensus_status,
-            rpcSource: live.url,
+            nodeId: live.payload.node_id,
           },
           'LIVE_LOCAL_DEVNET'
         )
@@ -1326,8 +1346,9 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT || 3000);
-  const server = app.listen(port, '0.0.0.0', () => {
-    console.log(`KYRAX Developer Portal & Simulation API listening on http://0.0.0.0:${port}`);
+  const host = process.env.PORTAL_HOST?.trim() || '0.0.0.0';
+  const server = app.listen(port, host, () => {
+    console.log(`KYRAX Developer Portal & Simulation API listening on http://${host}:${port}`);
   });
 
   const shutdown = (signal: string) => {

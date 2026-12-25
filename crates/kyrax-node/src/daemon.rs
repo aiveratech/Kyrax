@@ -53,6 +53,10 @@ const P2P_KEY_MAGIC: &[u8; 8] = b"KYXP2P01";
 const P2P_KEY_RAW_LEN: usize = 64; // 32-byte private || 32-byte public
 const P2P_KEY_TOTAL_LEN: usize = P2P_KEY_MAGIC.len() + 32 + P2P_KEY_RAW_LEN;
 const MAX_KNOWN_PEER_ADDRS: usize = 256;
+const MAX_VIEW_CHANGE_SLOTS: usize = 64;
+const MAX_ACTIVE_PROPOSALS: usize = 128;
+const MAX_FUTURE_HEADERS: usize = 128;
+const MAX_FUTURE_ROUND_LOOKAHEAD: Round = 16;
 
 fn effective_p2p_advertise_addr(config: &NodeConfig, listen_addr: SocketAddr) -> Option<String> {
     if let Some(adv) = &config.p2p_advertise_addr {
@@ -200,6 +204,8 @@ pub struct NodeRpcStatus {
     pub halted_reason: Option<String>,
     #[serde(default)]
     pub target_block_time_ms: Option<u64>,
+    #[serde(default)]
+    pub genesis_hash: Option<String>,
 }
 
 /// Persistent Curve25519 Noise static keypair stored with `0o600` permissions and SHA-256 checksum.
@@ -674,6 +680,7 @@ struct NodeRuntime {
     model: Option<QuorumModel>,
     genesis_validators: Vec<GenesisValidator>,
     genesis_target_block_time_ms: Option<u64>,
+    genesis_hash: Option<String>,
     hstate: HeightConsensusState,
     finalized_height: BlockHeight,
     finalized_blocks: BTreeMap<BlockHeight, FinalizedBlockRecord>,
@@ -776,6 +783,7 @@ impl NodeRuntime {
             halted: self.halted_reason.is_some(),
             halted_reason: self.halted_reason.clone(),
             target_block_time_ms: self.genesis_target_block_time_ms,
+            genesis_hash: self.genesis_hash.clone(),
         }
     }
 
@@ -1564,7 +1572,14 @@ impl NodeRuntime {
                         }
                     }
                     self.try_sign_and_record_vote(h, r, VotePhase::Prepare, bh);
-                } else if h <= self.hstate.height.saturating_add(4) {
+                } else if h <= self.hstate.height.saturating_add(4)
+                    && r <= self
+                        .hstate
+                        .current_round
+                        .saturating_add(MAX_FUTURE_ROUND_LOOKAHEAD)
+                    && self.active_proposals.len() < MAX_ACTIVE_PROPOSALS
+                    && self.verified_headers.len() < MAX_FUTURE_HEADERS
+                {
                     let bh = prop.proposal.block_hash;
                     self.verified_headers.insert((h, bh), header.clone());
                     self.active_proposals.insert((h, r), (prop, header));
@@ -1640,9 +1655,25 @@ impl NodeRuntime {
                     return;
                 }
                 if vh == self.hstate.height {
+                    if vr
+                        > self
+                            .hstate
+                            .current_round
+                            .saturating_add(MAX_FUTURE_ROUND_LOOKAHEAD)
+                    {
+                        self.rejected_invalid_messages += 1;
+                        return;
+                    }
+                    let slot = (vh, vr);
+                    if !self.view_change_pool.contains_key(&slot)
+                        && self.view_change_pool.len() >= MAX_VIEW_CHANGE_SLOTS
+                    {
+                        self.rejected_invalid_messages += 1;
+                        return;
+                    }
                     let sender = vc.message.sender;
                     self.view_change_pool
-                        .entry((vh, vr))
+                        .entry(slot)
                         .or_default()
                         .insert(sender, vc);
                     self.try_emit_new_view(vh, vr, &model);
@@ -1916,22 +1947,39 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         "Startup stage 1/5: node identities and storage initialized."
     );
 
-    let (model, genesis_validators, genesis_target_block_time_ms) = match &cfg.genesis_file {
-        Some(path) => {
-            let genesis = GenesisConfig::load_from_file(path)?;
-            if genesis.chain_id != cfg.chain_id.as_str() {
-                return Err(NodeError::InvalidGenesis(format!(
-                    "genesis chain_id '{}' does not match node chain_id '{}'",
-                    genesis.chain_id,
-                    cfg.chain_id.as_str()
-                )));
+    let (model, genesis_validators, genesis_target_block_time_ms, genesis_hash) =
+        match &cfg.genesis_file {
+            Some(path) => {
+                let genesis = GenesisConfig::load_from_file(path)?;
+                if genesis.chain_id != cfg.chain_id.as_str() {
+                    return Err(NodeError::InvalidGenesis(format!(
+                        "genesis chain_id '{}' does not match node chain_id '{}'",
+                        genesis.chain_id,
+                        cfg.chain_id.as_str()
+                    )));
+                }
+                let vals = genesis.validators.clone();
+                let block_time_ms = genesis.target_block_time_ms;
+                let genesis_bytes = bincode::serialize(&genesis)
+                    .map_err(|e| NodeError::InvalidGenesis(e.to_string()))?;
+                let hash_hex = sha256_domain(b"KYRAX_GENESIS_V1", &genesis_bytes).to_string();
+                if block_time_ms != cfg.block_interval_ms {
+                    warn!(
+                        node_id = %cfg.node_id,
+                        genesis_target_block_time_ms = block_time_ms,
+                        configured_block_interval_ms = cfg.block_interval_ms,
+                        "Genesis target_block_time_ms differs from KYRAX_BLOCK_INTERVAL_MS."
+                    );
+                }
+                (
+                    Some(genesis.to_quorum_model()?),
+                    vals,
+                    Some(block_time_ms),
+                    Some(hash_hex),
+                )
             }
-            let vals = genesis.validators.clone();
-            let block_time_ms = genesis.target_block_time_ms;
-            (Some(genesis.to_quorum_model()?), vals, Some(block_time_ms))
-        }
-        None => (None, Vec::new(), None),
-    };
+            None => (None, Vec::new(), None, None),
+        };
 
     let finalized_height = store
         .get_latest_height()
@@ -2109,6 +2157,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         model,
         genesis_validators,
         genesis_target_block_time_ms,
+        genesis_hash,
         hstate,
         finalized_height,
         finalized_blocks,
@@ -2670,6 +2719,7 @@ mod daemon_tests {
             model,
             genesis_validators: Vec::new(),
             genesis_target_block_time_ms: None,
+            genesis_hash: None,
             hstate: HeightConsensusState::new(chain_id, finalized_height + 1),
             finalized_height,
             finalized_blocks: BTreeMap::new(),

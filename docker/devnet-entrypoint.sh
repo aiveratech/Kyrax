@@ -47,10 +47,15 @@ if [ "${KYRAX_AUTO_GENESIS:-1}" = "1" ] && [ ! -f "${GENESIS_PATH}" ]; then
   done
 
   if [ "${NODE_ID}" = "kyrax-node-1" ] || [ ! -f "${GENESIS_PATH}" ]; then
+    TARGET_BLOCK_TIME_MS="${KYRAX_TARGET_BLOCK_TIME_MS:-${KYRAX_BLOCK_INTERVAL_MS:-1000}}"
+    if ! [[ "${TARGET_BLOCK_TIME_MS}" =~ ^[0-9]+$ ]] || [ "${TARGET_BLOCK_TIME_MS}" -lt 250 ]; then
+      echo "[${NODE_ID}] ERROR: target_block_time_ms must be an integer >= 250, got '${TARGET_BLOCK_TIME_MS}'" >&2
+      exit 1
+    fi
     TMP_GEN="${SHARED_DIR}/.genesis.json.tmp.$$"
-    jq -s --arg cid "${CHAIN_ID}" '{
+    jq -s --arg cid "${CHAIN_ID}" --argjson bt "${TARGET_BLOCK_TIME_MS}" '{
       chain_id: $cid,
-      target_block_time_ms: 1000,
+      target_block_time_ms: $bt,
       validators: map({id: .node_id, address: .validator_address, voting_power: 100})
     }' "${IDENT_FILES[@]}" > "${TMP_GEN}"
     mv -n "${TMP_GEN}" "${GENESIS_PATH}" || rm -f "${TMP_GEN}"
