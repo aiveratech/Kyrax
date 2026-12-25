@@ -347,14 +347,14 @@ fn load_finalized_blocks(
     chain_id: &ChainId,
     model: Option<&QuorumModel>,
 ) -> Result<BTreeMap<BlockHeight, FinalizedBlockRecord>, NodeError> {
-    if max_height > 0 && model.is_none() {
-        return Err(NodeError::StorageError(
-            "cannot validate persisted finalized blocks without a validator model/genesis configuration".into(),
-        ));
+    if max_height == 0 {
+        return Ok(BTreeMap::new());
     }
 
     let model = model.ok_or_else(|| {
-        NodeError::StorageError("validator model unavailable for finalized block validation".into())
+        NodeError::StorageError(
+            "cannot validate persisted finalized blocks without a validator model/genesis configuration".into(),
+        )
     })?;
     let mut map = BTreeMap::new();
     for h in 1..=max_height {
