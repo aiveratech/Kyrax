@@ -362,4 +362,62 @@ mod tests {
         assert!(state.accounts.is_empty());
         assert_eq!(state.state_root(), initial_root);
     }
+
+    #[test]
+    fn nonce_overflow_rejects_without_mutating_sender() {
+        let alice = KeyPair::generate();
+        let bob = KeyPair::generate();
+        let alice_addr = alice.public_key().derive_address();
+        let bob_addr = bob.public_key().derive_address();
+        let mut state =
+            DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
+        state.accounts.insert(
+            alice_addr,
+            AccountState {
+                balance: 100,
+                nonce: Nonce::MAX,
+            },
+        );
+        let before = state.clone();
+        let tx = make_signed_tx(&alice, bob_addr, 10, 1, Nonce::MAX);
+        assert_eq!(
+            state.apply_transaction(&tx).unwrap_err(),
+            ExecutionError::ArithmeticOverflow
+        );
+        assert_eq!(state.accounts, before.accounts);
+        assert_eq!(state.state_root(), before.state_root());
+    }
+
+    #[test]
+    fn recipient_balance_overflow_rejects_without_mutating_either_account() {
+        let alice = KeyPair::generate();
+        let bob = KeyPair::generate();
+        let alice_addr = alice.public_key().derive_address();
+        let bob_addr = bob.public_key().derive_address();
+        let mut state =
+            DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
+        state.accounts.insert(
+            alice_addr,
+            AccountState {
+                balance: 100,
+                nonce: 0,
+            },
+        );
+        state.accounts.insert(
+            bob_addr,
+            AccountState {
+                balance: BaseUnit::MAX,
+                nonce: 7,
+            },
+        );
+        let before = state.clone();
+        let tx = make_signed_tx(&alice, bob_addr, 1, 1, 0);
+        assert_eq!(
+            state.apply_transaction(&tx).unwrap_err(),
+            ExecutionError::ArithmeticOverflow
+        );
+        assert_eq!(state.accounts, before.accounts);
+        assert_eq!(state.state_root(), before.state_root());
+    }
+
 }
