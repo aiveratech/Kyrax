@@ -273,9 +273,9 @@ fn write_p2p_key_atomic(path: &Path, body: &[u8]) -> Result<(), NodeError> {
         .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
 
     fs::rename(&tmp_path, path).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    let dir = File::open(parent).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+    dir.sync_all()
+        .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
     Ok(())
 }
 
@@ -349,31 +349,30 @@ fn load_finalized_blocks(
 ) -> Result<BTreeMap<BlockHeight, FinalizedBlockRecord>, NodeError> {
     let mut map = BTreeMap::new();
     for h in 1..=max_height {
-        if let Some(bytes) = store
+        let bytes = store
             .get(StorageNamespace::Blocks, &block_storage_key(h))
             .map_err(|e| NodeError::StorageError(e.to_string()))?
+            .ok_or_else(|| {
+                NodeError::StorageError(format!("missing finalized block record at height {h}"))
+            })?;
+        let record: FinalizedBlockRecord =
+            bincode::deserialize(&bytes).map_err(|e| NodeError::StorageError(e.to_string()))?;
+        if record.height != h
+            || record.commit_qc.chain_id != *chain_id
+            || record.commit_qc.height != h
+            || record.commit_qc.phase != VotePhase::Commit
+            || record.commit_qc.block_hash != record.block_hash
         {
-            let record: FinalizedBlockRecord =
-                bincode::deserialize(&bytes).map_err(|e| NodeError::StorageError(e.to_string()))?;
-            if record.height != h
-                || record.commit_qc.chain_id != *chain_id
-                || record.commit_qc.height != h
-                || record.commit_qc.phase != VotePhase::Commit
-                || record.commit_qc.block_hash != record.block_hash
-            {
-                return Err(NodeError::StorageError(format!(
-                    "inconsistent finalized block record at height {h}"
-                )));
-            }
-            if let Some(model) = model {
-                record.commit_qc.verify(chain_id, model).map_err(|e| {
-                    NodeError::StorageError(format!(
-                        "invalid finalized block QC at height {h}: {e}"
-                    ))
-                })?;
-            }
-            map.insert(h, record);
+            return Err(NodeError::StorageError(format!(
+                "inconsistent finalized block record at height {h}"
+            )));
         }
+        if let Some(model) = model {
+            record.commit_qc.verify(chain_id, model).map_err(|e| {
+                NodeError::StorageError(format!("invalid finalized block QC at height {h}: {e}"))
+            })?;
+        }
+        map.insert(h, record);
     }
     Ok(map)
 }
@@ -1852,5 +1851,17 @@ mod daemon_tests {
             .get(StorageNamespace::Metadata, kyrax_storage::LATEST_HEIGHT_KEY)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn missing_finalized_block_record_fails_closed() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let store = InMemoryStorage::default();
+
+        assert!(matches!(
+            load_finalized_blocks(&store, 1, &chain_id, None),
+            Err(NodeError::StorageError(message))
+                if message.contains("missing finalized block record")
+        ));
     }
 }
