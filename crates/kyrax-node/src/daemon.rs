@@ -94,6 +94,10 @@ pub struct RpcHealthResponse {
     pub current_height: BlockHeight,
     pub finalized_height: BlockHeight,
     pub connected_peers: usize,
+    #[serde(default)]
+    pub halted: bool,
+    #[serde(default)]
+    pub halted_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -155,6 +159,10 @@ pub struct NodeRpcStatus {
     pub rejected_stale_messages: u64,
     pub rejected_invalid_messages: u64,
     pub latest_signed_vote: Option<SignedConsensusVote>,
+    #[serde(default)]
+    pub halted: bool,
+    #[serde(default)]
+    pub halted_reason: Option<String>,
 }
 
 /// Persistent Curve25519 Noise static keypair stored with `0o600` permissions and SHA-256 checksum.
@@ -370,8 +378,14 @@ fn load_finalized_blocks(
             })?;
         let record: FinalizedBlockRecord =
             bincode::deserialize(&bytes).map_err(|e| NodeError::StorageError(e.to_string()))?;
+        let expected_proposer = model.select_proposer_round_robin(h, record.round).map_err(|e| {
+            NodeError::StorageError(format!(
+                "cannot derive proposer for finalized block at height {h}: {e}"
+            ))
+        })?;
         if record.height != h
             || record.prev_block_hash != expected_prev_hash
+            || record.proposer != expected_proposer
             || record.commit_qc.chain_id != *chain_id
             || record.commit_qc.height != h
             || record.commit_qc.round != record.round
@@ -394,6 +408,19 @@ fn load_finalized_blocks(
         })?;
         expected_prev_hash = record.block_hash;
         map.insert(h, record);
+    }
+    if let Some(root_bytes) = store
+        .get(
+            StorageNamespace::Metadata,
+            kyrax_storage::LATEST_STATE_ROOT_KEY,
+        )
+        .map_err(|e| NodeError::StorageError(e.to_string()))?
+    {
+        if root_bytes.as_slice() != expected_prev_hash.as_bytes() {
+            return Err(NodeError::StorageError(format!(
+                "latest_state_root mismatch at finalized height {max_height}"
+            )));
+        }
     }
     Ok(map)
 }
@@ -477,9 +504,36 @@ struct NodeRuntime {
 impl NodeRuntime {
     fn halt_consensus(&mut self, reason: String) {
         if self.halted_reason.is_none() {
-            warn!(node_id = %self.config.node_id, error = %reason, "Consensus runtime halted after a safety-critical failure.");
+            warn!(
+                node_id = %self.config.node_id,
+                error = %reason,
+                "Consensus runtime halted after a safety-critical failure."
+            );
             self.halted_reason = Some(reason);
         }
+    }
+
+    fn health_snapshot(&self) -> (&'static str, RpcHealthResponse) {
+        let halted = self.halted_reason.is_some();
+        let http_status = if halted {
+            "503 Service Unavailable"
+        } else {
+            "200 OK"
+        };
+        let health = RpcHealthResponse {
+            status: if halted { "halted" } else { "ok" }.to_string(),
+            node_id: self.config.node_id.clone(),
+            chain_id: self.config.chain_id.as_str().to_string(),
+            consensus_status: CONSENSUS_MATURITY_STATUS.to_string(),
+            is_live_network: false,
+            data_source: "LOCAL_NODE_RPC".to_string(),
+            current_height: self.hstate.height,
+            finalized_height: self.finalized_height,
+            connected_peers: self.peers.len(),
+            halted,
+            halted_reason: self.halted_reason.clone(),
+        };
+        (http_status, health)
     }
 
     fn status_snapshot(&self) -> NodeRpcStatus {
@@ -534,6 +588,8 @@ impl NodeRuntime {
             rejected_stale_messages: self.rejected_stale_messages,
             rejected_invalid_messages: self.rejected_invalid_messages,
             latest_signed_vote: self.latest_own_signed_vote.clone(),
+            halted: self.halted_reason.is_some(),
+            halted_reason: self.halted_reason.clone(),
         }
     }
 
@@ -590,9 +646,16 @@ impl NodeRuntime {
             .prepare_safe_sign_vote(height, round, phase, block_hash)
         {
             Ok((signed_vote, candidate_watermark)) => {
+                // Both `hstate` and `SigningWatermark` stay untouched in memory until the single
+                // atomic `apply_batch` below persists them together before any broadcast.
                 let mut staged = self.hstate.clone();
                 if let Err(err) = staged.record_vote(&model, signed_vote.clone()) {
-                    warn!(node_id = %self.config.node_id, error = %err, "Failed recording own signed vote.");
+                    self.signed_phases.insert((height, round, phase));
+                    warn!(
+                        node_id = %self.config.node_id,
+                        error = %err,
+                        "Failed recording own signed vote."
+                    );
                 } else {
                     let snapshot_result = staged
                         .to_bytes()
@@ -765,7 +828,7 @@ impl NodeRuntime {
                 VotePhase::Commit,
                 finalized_hash,
             ) {
-                self.commit_finalized_block(height, finalized_hash, commit_qc, true);
+                self.commit_finalized_block(height, finalized_hash, commit_qc, true, true);
                 return;
             }
         }
@@ -792,7 +855,7 @@ impl NodeRuntime {
     }
 
     fn try_emit_new_view(&mut self, height: BlockHeight, new_round: Round, model: &QuorumModel) {
-        if self.sent_new_views.contains(&(height, new_round)) {
+        if self.halted_reason.is_some() || self.sent_new_views.contains(&(height, new_round)) {
             return;
         }
         let Ok(expected_proposer) = model.select_proposer_round_robin(height, new_round) else {
@@ -819,11 +882,11 @@ impl NodeRuntime {
             .validator
             .build_and_sign_new_view(height, new_round, vcs, model)
         {
-            self.sent_new_views.insert((height, new_round));
             let mut staged = self.hstate.clone();
             if staged.apply_new_view(nv.clone(), model).is_ok() {
                 match ValidatorNode::save_height_state(&mut self.store, &staged) {
                     Ok(()) => {
+                        self.sent_new_views.insert((height, new_round));
                         self.hstate = staged;
                         self.active_new_views
                             .insert((height, new_round), nv.clone());
@@ -843,27 +906,41 @@ impl NodeRuntime {
         block_hash: Hash256,
         commit_qc: QuorumCertificate,
         broadcast_sync: bool,
+        halt_on_inconsistency: bool,
     ) {
         if self.halted_reason.is_some() || height <= self.finalized_height {
             return;
         }
         let Some(model) = self.model.as_ref() else {
-            self.halt_consensus("cannot finalize without validator model".into());
+            if halt_on_inconsistency {
+                self.halt_consensus("cannot finalize without validator model".into());
+            } else {
+                self.rejected_invalid_messages += 1;
+            }
             return;
         };
         if height != self.finalized_height.saturating_add(1)
             || commit_qc.verify(&self.config.chain_id, model).is_err()
             || commit_qc.phase != VotePhase::Commit
             || commit_qc.height != height
+            || commit_qc.block_hash != block_hash
         {
-            self.halt_consensus("refusing inconsistent finalized block/QC".into());
+            if halt_on_inconsistency {
+                self.halt_consensus("refusing inconsistent finalized block/QC".into());
+            } else {
+                self.rejected_invalid_messages += 1;
+            }
             return;
         }
         let round = commit_qc.round;
         let proposer = match model.select_proposer_round_robin(height, round) {
             Ok(address) => address,
             Err(err) => {
-                self.halt_consensus(format!("cannot derive finalized proposer: {err}"));
+                if halt_on_inconsistency {
+                    self.halt_consensus(format!("cannot derive finalized proposer: {err}"));
+                } else {
+                    self.rejected_invalid_messages += 1;
+                }
                 return;
             }
         };
@@ -876,7 +953,11 @@ impl NodeRuntime {
             prev_block_hash,
         ) != block_hash
         {
-            self.halt_consensus("finalized block hash does not match canonical header".into());
+            if halt_on_inconsistency {
+                self.halt_consensus("finalized block hash does not match canonical header".into());
+            } else {
+                self.rejected_invalid_messages += 1;
+            }
             return;
         }
         let record = FinalizedBlockRecord {
@@ -930,6 +1011,11 @@ impl NodeRuntime {
 
     fn handle_network_message(&mut self, from_peer: PeerId, msg: NetworkMessage) {
         if self.halted_reason.is_some() {
+            if let NetworkMessage::Ping(n) = msg {
+                if let Some(handle) = self.peers.get(&from_peer) {
+                    let _ = handle.tx.try_send(NetworkMessage::Pong(n));
+                }
+            }
             return;
         }
         match msg {
@@ -1002,9 +1088,17 @@ impl NodeRuntime {
                 block_hash,
                 commit_qc,
             } => {
+                if height <= self.finalized_height {
+                    self.rejected_stale_messages += 1;
+                    return;
+                }
                 let Some(model) = self.model.clone() else {
                     return;
                 };
+                if height != self.finalized_height.saturating_add(1) {
+                    self.rejected_invalid_messages += 1;
+                    return;
+                }
                 let expected_proposer = model.select_proposer_round_robin(height, round).ok();
                 if commit_qc.verify(&self.config.chain_id, &model).is_err()
                     || commit_qc.phase != VotePhase::Commit
@@ -1024,9 +1118,7 @@ impl NodeRuntime {
                     self.rejected_invalid_messages += 1;
                     return;
                 }
-                if height > self.finalized_height {
-                    self.commit_finalized_block(height, block_hash, commit_qc, false);
-                }
+                self.commit_finalized_block(height, block_hash, commit_qc, false, false);
             }
             NetworkMessage::QuorumCertificate(qc) => {
                 let Some(model) = self.model.clone() else {
@@ -1275,19 +1367,9 @@ async fn handle_http_request(
         )
     } else if path == "/health" {
         let guard = runtime.lock().await;
-        let health = RpcHealthResponse {
-            status: "ok".to_string(),
-            node_id: guard.config.node_id.clone(),
-            chain_id: guard.config.chain_id.as_str().to_string(),
-            consensus_status: CONSENSUS_MATURITY_STATUS.to_string(),
-            is_live_network: false,
-            data_source: "LOCAL_NODE_RPC".to_string(),
-            current_height: guard.hstate.height,
-            finalized_height: guard.finalized_height,
-            connected_peers: guard.peers.len(),
-        };
+        let (http_status, health) = guard.health_snapshot();
         let payload = serde_json::to_string_pretty(&health).unwrap_or_else(|_| "{}".to_string());
-        ("200 OK", "application/json", payload)
+        (http_status, "application/json", payload)
     } else if path == "/" || path == "/status" {
         let guard = runtime.lock().await;
         let payload = serde_json::to_string_pretty(&guard.status_snapshot())
@@ -1693,6 +1775,9 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                 interval.tick().await;
                 let targets: Vec<String> = {
                     let mut guard = rt.lock().await;
+                    if guard.halted_reason.is_some() {
+                        break;
+                    }
                     let connected_addrs: BTreeSet<String> = guard
                         .peers
                         .keys()
@@ -1773,27 +1858,35 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                             }
                         };
                         if replace {
-                            guard.peers.insert(peer_id.clone(), PeerHandle { conn_id, tx: writer_tx.clone() });
+                            guard.peers.insert(
+                                peer_id.clone(),
+                                PeerHandle {
+                                    conn_id,
+                                    tx: writer_tx.clone(),
+                                },
+                            );
                             let _ = writer_tx.try_send(NetworkMessage::PeerAnnounce {
                                 listen_addr: guard.p2p_listen_addr.to_string(),
                                 peer_id: guard.p2p_identity.peer_id.clone(),
                             });
+                            // Never sync or replay consensus state after a safety-critical halt.
+                            if guard.halted_reason.is_some() {
+                                continue;
+                            }
                             let list: Vec<String> = guard.known_addrs.iter().cloned().collect();
                             if !list.is_empty() {
                                 let _ = writer_tx.try_send(NetworkMessage::PeerList(list));
                             }
                             let _ = writer_tx.try_send(NetworkMessage::SyncRequest {
-                                from_height: guard.finalized_height + 1,
+                                from_height: guard.finalized_height.saturating_add(1),
                                 max_blocks: 32,
                             });
-                            // Never replay consensus state after a safety-critical runtime halt.
-                            if guard.halted_reason.is_some() {
-                                continue;
-                            }
-                            // Share current height NewView/ViewChange/proposal/votes with newly connected peer
+                            // Share current height NewView/ViewChange/proposal/votes with new peer
                             let cur_h = guard.hstate.height;
                             let cur_r = guard.hstate.current_round;
-                            if let Some(nv) = guard.active_new_views.get(&(cur_h, cur_r)).cloned() {
+                            if let Some(nv) =
+                                guard.active_new_views.get(&(cur_h, cur_r)).cloned()
+                            {
                                 let _ = writer_tx.try_send(NetworkMessage::NewView(nv));
                             }
                             let vcs_to_share: Vec<SignedViewChange> = guard
@@ -1805,11 +1898,19 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                             for vc in vcs_to_share {
                                 let _ = writer_tx.try_send(NetworkMessage::ViewChange(vc));
                             }
-                            if let Some(prop) = guard.active_proposals.get(&(cur_h, cur_r)).cloned() {
+                            if let Some(prop) =
+                                guard.active_proposals.get(&(cur_h, cur_r)).cloned()
+                            {
                                 let _ = writer_tx.try_send(NetworkMessage::BlockProposal(prop));
                             }
-                            for phase in [VotePhase::Prepare, VotePhase::PreCommit, VotePhase::Commit] {
-                                if let Some(v) = guard.active_votes.get(&(cur_h, cur_r, phase)).cloned() {
+                            for phase in [
+                                VotePhase::Prepare,
+                                VotePhase::PreCommit,
+                                VotePhase::Commit,
+                            ] {
+                                if let Some(v) =
+                                    guard.active_votes.get(&(cur_h, cur_r, phase)).cloned()
+                                {
                                     let _ = writer_tx.try_send(NetworkMessage::ConsensusVote(v));
                                 }
                             }
@@ -1956,5 +2057,213 @@ mod daemon_tests {
 
         let loaded = load_finalized_blocks(&store, 0, &chain_id, None).unwrap();
         assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn load_finalized_blocks_rejects_state_root_mismatch() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let kp = KeyPair::generate();
+        let proposer = kp.public_key().derive_address();
+        let model = QuorumModel::new(vec![ValidatorInfo {
+            address: proposer,
+            voting_power: 100,
+            active: true,
+        }])
+        .unwrap();
+        let block_hash =
+            derive_candidate_block_hash(&chain_id, 1, 0, proposer, Hash256::ZERO);
+        let vote = SignedConsensusVote::sign_with(
+            ConsensusVote {
+                chain_id: chain_id.clone(),
+                height: 1,
+                round: 0,
+                phase: VotePhase::Commit,
+                block_hash,
+                voter: proposer,
+            },
+            &kp,
+        )
+        .unwrap();
+        let record = FinalizedBlockRecord {
+            height: 1,
+            prev_block_hash: Hash256::ZERO,
+            round: 0,
+            proposer,
+            block_hash,
+            commit_qc: QuorumCertificate {
+                chain_id: chain_id.clone(),
+                height: 1,
+                round: 0,
+                phase: VotePhase::Commit,
+                block_hash,
+                votes: vec![vote],
+            },
+        };
+        let next = HeightConsensusState::new(chain_id.clone(), 2);
+        let mut store = InMemoryStorage::default();
+        save_finalized_block(&mut store, &record, &next).unwrap();
+        assert!(load_finalized_blocks(&store, 1, &chain_id, Some(&model)).is_ok());
+
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: kyrax_storage::LATEST_STATE_ROOT_KEY.to_vec(),
+                value: Hash256::from_bytes([0xee; 32]).as_bytes().to_vec(),
+            }])
+            .unwrap();
+        assert!(matches!(
+            load_finalized_blocks(&store, 1, &chain_id, Some(&model)),
+            Err(NodeError::StorageError(message))
+                if message.contains("latest_state_root mismatch")
+        ));
+    }
+
+    fn build_test_runtime(
+        label: &str,
+        chain_id: ChainId,
+        kp: KeyPair,
+        model: Option<QuorumModel>,
+        finalized_height: BlockHeight,
+    ) -> (NodeRuntime, std::path::PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kyrax_daemon_test_{label}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let store = AtomicFileStorage::open(dir.join("node_state.stg")).unwrap();
+        let validator = ValidatorNode::from_keypair_and_store(chain_id.clone(), kp, &store).unwrap();
+        let p2p_kp = generate_noise_static_keypair().unwrap();
+        let p2p_identity = P2pStaticIdentity {
+            peer_id: derive_peer_id(&p2p_kp.public),
+            private: p2p_kp.private,
+            public: p2p_kp.public,
+        };
+        let config = NodeConfig::local_devnet_default("val-1").unwrap();
+        let runtime = NodeRuntime {
+            config,
+            p2p_identity,
+            p2p_listen_addr: "127.0.0.1:26656".parse().unwrap(),
+            rpc_listen_addr: "127.0.0.1:26657".parse().unwrap(),
+            store,
+            validator,
+            model,
+            genesis_validators: Vec::new(),
+            hstate: HeightConsensusState::new(chain_id, finalized_height + 1),
+            finalized_height,
+            finalized_blocks: BTreeMap::new(),
+            last_finalized_at_ms: 0,
+            timeout_driver: RoundTimeoutDriver::new(1000, 4, now_ms()),
+            future_buf: FutureMessageBuffer::new(2, 4, 16, 4),
+            proposed_rounds: BTreeSet::new(),
+            signed_phases: BTreeSet::new(),
+            active_proposals: BTreeMap::new(),
+            active_votes: BTreeMap::new(),
+            view_change_pool: BTreeMap::new(),
+            sent_view_changes: BTreeSet::new(),
+            sent_new_views: BTreeSet::new(),
+            active_new_views: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            known_addrs: BTreeSet::new(),
+            dialing_addrs: BTreeSet::new(),
+            peer_listen_addrs: BTreeMap::new(),
+            next_conn_id: 1,
+            view_changes_total: 0,
+            rejected_stale_messages: 0,
+            rejected_invalid_messages: 0,
+            latest_own_signed_vote: None,
+            halted_reason: None,
+        };
+        (runtime, dir)
+    }
+
+    #[test]
+    fn health_snapshot_returns_503_and_halted_flag_when_runtime_halted() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let (mut runtime, dir) =
+            build_test_runtime("health", chain_id, KeyPair::generate(), None, 0);
+
+        let (code_ok, ok_health) = runtime.health_snapshot();
+        assert_eq!(code_ok, "200 OK");
+        assert!(!ok_health.halted);
+        assert_eq!(ok_health.status, "ok");
+
+        runtime.halt_consensus("injected test failure".into());
+        let (code_halted, halted_health) = runtime.health_snapshot();
+        assert_eq!(code_halted, "503 Service Unavailable");
+        assert!(halted_health.halted);
+        assert_eq!(halted_health.status, "halted");
+        assert_eq!(
+            halted_health.halted_reason.as_deref(),
+            Some("injected test failure")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_response_stale_and_gap_do_not_halt_runtime() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let kp = KeyPair::generate();
+        let proposer = kp.public_key().derive_address();
+        let model = QuorumModel::new(vec![ValidatorInfo {
+            address: proposer,
+            voting_power: 100,
+            active: true,
+        }])
+        .unwrap();
+        let h1_hash = derive_candidate_block_hash(&chain_id, 1, 0, proposer, Hash256::ZERO);
+        let h1_vote = SignedConsensusVote::sign_with(
+            ConsensusVote {
+                chain_id: chain_id.clone(),
+                height: 1,
+                round: 0,
+                phase: VotePhase::Commit,
+                block_hash: h1_hash,
+                voter: proposer,
+            },
+            &kp,
+        )
+        .unwrap();
+        let h1_qc = QuorumCertificate {
+            chain_id: chain_id.clone(),
+            height: 1,
+            round: 0,
+            phase: VotePhase::Commit,
+            block_hash: h1_hash,
+            votes: vec![h1_vote],
+        };
+        let (mut runtime, dir) =
+            build_test_runtime("sync_gap", chain_id, KeyPair::generate(), Some(model), 1);
+
+        // Stale height <= finalized_height increments stale counter without halting.
+        runtime.handle_network_message(
+            PeerId("peer_test".into()),
+            NetworkMessage::SyncResponse {
+                height: 1,
+                prev_block_hash: Hash256::ZERO,
+                round: 0,
+                proposer,
+                block_hash: h1_hash,
+                commit_qc: h1_qc.clone(),
+            },
+        );
+        assert_eq!(runtime.rejected_stale_messages, 1);
+        assert!(runtime.halted_reason.is_none());
+
+        // Non-contiguous height gap increments invalid counter without halting.
+        runtime.handle_network_message(
+            PeerId("peer_test".into()),
+            NetworkMessage::SyncResponse {
+                height: 5,
+                prev_block_hash: Hash256::ZERO,
+                round: 0,
+                proposer,
+                block_hash: h1_hash,
+                commit_qc: h1_qc,
+            },
+        );
+        assert_eq!(runtime.rejected_invalid_messages, 1);
+        assert!(runtime.halted_reason.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

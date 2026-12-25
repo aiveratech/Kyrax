@@ -51,13 +51,26 @@ fn main() {
     }
 
     if let Ok(dir) = std::env::var("KYRAX_DATA_DIR") {
+        if dir.trim().is_empty() {
+            eprintln!("Invalid KYRAX_DATA_DIR: path must not be empty");
+            std::process::exit(1);
+        }
         config.data_dir = Some(PathBuf::from(dir));
     }
     if let Ok(key_file) = std::env::var("KYRAX_KEY_FILE") {
+        if key_file.trim().is_empty() {
+            eprintln!("Invalid KYRAX_KEY_FILE: path must not be empty");
+            std::process::exit(1);
+        }
         config.key_file = Some(PathBuf::from(key_file));
     }
     if let Ok(metrics_bind) = std::env::var("KYRAX_METRICS_BIND") {
-        config.metrics_bind = Some(metrics_bind);
+        let trimmed = metrics_bind.trim();
+        if trimmed.parse::<std::net::SocketAddr>().is_err() {
+            eprintln!("Invalid KYRAX_METRICS_BIND='{metrics_bind}'; expected ip:port");
+            std::process::exit(1);
+        }
+        config.metrics_bind = Some(trimmed.to_string());
     }
     if let Ok(genesis_file) = std::env::var("KYRAX_GENESIS_FILE") {
         if !genesis_file.trim().is_empty() {
@@ -93,7 +106,7 @@ fn main() {
     }
 
     if let Ok(mode) = std::env::var("KYRAX_VALIDATOR_MODE") {
-        match mode.as_str() {
+        match mode.trim().to_ascii_lowercase().as_str() {
             "dev-ephemeral" => config.validator_mode = ValidatorRunMode::DevEphemeral,
             "persistent-devnet" => {
                 config.validator_mode = ValidatorRunMode::PersistentDevnet;

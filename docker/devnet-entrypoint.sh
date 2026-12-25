@@ -36,13 +36,23 @@ if [ "${KYRAX_AUTO_GENESIS:-1}" = "1" ] && [ ! -f "${GENESIS_PATH}" ]; then
     sleep 0.5
   done
 
+  IDENT_FILES=()
+  for vid in ${EXPECTED_VALIDATORS}; do
+    ID_FILE="${IDENT_DIR}/${vid}.json"
+    if [ ! -s "${ID_FILE}" ]; then
+      echo "[${NODE_ID}] ERROR: missing validator public identity file ${ID_FILE}" >&2
+      exit 1
+    fi
+    IDENT_FILES+=("${ID_FILE}")
+  done
+
   if [ "${NODE_ID}" = "kyrax-node-1" ] || [ ! -f "${GENESIS_PATH}" ]; then
     TMP_GEN="${SHARED_DIR}/.genesis.json.tmp.$$"
     jq -s --arg cid "${CHAIN_ID}" '{
       chain_id: $cid,
       target_block_time_ms: 1000,
       validators: map({id: .node_id, address: .validator_address, voting_power: 100})
-    }' "${IDENT_DIR}"/*.json > "${TMP_GEN}"
+    }' "${IDENT_FILES[@]}" > "${TMP_GEN}"
     mv -n "${TMP_GEN}" "${GENESIS_PATH}" || rm -f "${TMP_GEN}"
   fi
 

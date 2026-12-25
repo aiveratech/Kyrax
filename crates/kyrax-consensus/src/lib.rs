@@ -566,6 +566,11 @@ impl HeightConsensusState {
         {
             return Err(ConsensusError::LockedBlockViolation);
         }
+        if self.locked_round == Some(self.current_round)
+            && self.round_state.locked_hash != self.locked_hash
+        {
+            return Err(ConsensusError::LockedBlockViolation);
+        }
         if let Some(precommitted) = self.round_state.precommitted_hash {
             if self.locked_hash != Some(precommitted) {
                 return Err(ConsensusError::LockedBlockViolation);

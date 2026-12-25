@@ -288,6 +288,7 @@ name = "kyrax-consensus"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "kyrax-core",
  "kyrax-cryptography",
  "kyrax-types",
  "serde",
@@ -335,6 +336,7 @@ version = "0.1.0"
 dependencies = [
  "kyrax-core",
  "kyrax-cryptography",
+ "kyrax-execution",
  "kyrax-types",
  "serde",
  "thiserror",

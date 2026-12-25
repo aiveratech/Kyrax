@@ -10,6 +10,8 @@ interface DevnetNode {
   peers: string[];
   height: number;
   online: boolean;
+  halted?: boolean;
+  haltedReason?: string | null;
   status?: string;
 }
 
@@ -163,22 +165,44 @@ export function DevnetMonitorView() {
                 <button
                   type="button"
                   onClick={() => toggleNode(node.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                    node.online
+                  disabled={dataSource === 'LIVE_LOCAL_DEVNET'}
+                  title={
+                    dataSource === 'LIVE_LOCAL_DEVNET'
+                      ? 'Canlı OS süreçleri arayüzden kapatılamaz; yalnızca simülasyon modunda aktiftir.'
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
+                    node.halted
+                      ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
+                      : node.online
                       ? 'border-[#2B4675] bg-[#0D1B33] text-[#67E8F9] hover:border-amber-400 hover:text-amber-300'
                       : 'border-amber-500/50 bg-amber-500/15 text-amber-300 hover:border-emerald-400 hover:text-emerald-300'
                   }`}
                 >
                   <Power className="h-3.5 w-3.5" />
-                  {node.online ? 'Kapat' : 'Başlat'}
+                  {dataSource === 'LIVE_LOCAL_DEVNET'
+                    ? node.halted
+                      ? 'Durduruldu (Halt)'
+                      : 'Canlı Süreç'
+                    : node.online
+                    ? 'Kapat'
+                    : 'Başlat'}
                 </button>
               </div>
 
               <div className="grid grid-cols-3 gap-2 border-t border-[#1C3156] pt-3 text-xs">
                 <div>
                   <div className="text-[#64748B]">Durum</div>
-                  <div className={`mt-0.5 font-medium ${node.online ? 'text-emerald-400' : 'text-amber-400'}`}>
-                    {node.online ? 'Çevrimiçi' : 'Çevrimdışı'}
+                  <div
+                    className={`mt-0.5 font-medium ${
+                      node.halted
+                        ? 'text-rose-400'
+                        : node.online
+                        ? 'text-emerald-400'
+                        : 'text-amber-400'
+                    }`}
+                  >
+                    {node.halted ? 'Halted (Güvenlik)' : node.online ? 'Çevrimiçi' : 'Çevrimdışı'}
                   </div>
                 </div>
                 <div>
@@ -192,6 +216,11 @@ export function DevnetMonitorView() {
                   </div>
                 </div>
               </div>
+              {node.halted && node.haltedReason && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-200 break-words">
+                  Halt nedeni: {node.haltedReason}
+                </div>
+              )}
               <div className="text-xs text-[#64748B]">
                 Eşler (Peers): <span className="font-mono text-[#94A3B8]">{node.peers.join(', ')}</span>
               </div>

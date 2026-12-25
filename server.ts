@@ -94,6 +94,8 @@ interface RustNodeStatus {
   buffered_future_votes: number;
   rejected_stale_messages: number;
   rejected_invalid_messages: number;
+  halted?: boolean;
+  halted_reason?: string | null;
 }
 
 interface RustBlockSummary {
@@ -524,10 +526,11 @@ async function startServer() {
   app.get('/api/v1/health', async (_req: Request, res: Response) => {
     const live = await fetchFirstReachable<RustNodeStatus>('/status');
     if (live) {
-      res.json(
+      const halted = Boolean(live.payload.halted);
+      res.status(halted ? 503 : 200).json(
         envelope(
           {
-            status: 'ok',
+            status: halted ? 'halted' : 'ok',
             service: 'kyrax-portal-live-devnet-proxy',
             phase: 'MULTI_PROCESS_LOCAL_DEVNET',
             rustNodeConnected: true,
@@ -536,6 +539,8 @@ async function startServer() {
             finalizedHeight: live.payload.finalized_height,
             connectedPeers: live.payload.connected_peers,
             consensusStatus: live.payload.consensus_status,
+            halted,
+            haltedReason: live.payload.halted_reason ?? null,
           },
           'LIVE_LOCAL_DEVNET'
         )
@@ -570,13 +575,17 @@ async function startServer() {
         targetBlockTimeMs: 400,
         activeValidators: activeVals,
         totalValidators: totalVals,
-        networkHealthLabel: `Canlı Yerel Devnet Bağlı (${live.payload.node_id})`,
+        networkHealthLabel: live.payload.halted
+          ? `Güvenlik Durdurması / Halted (${live.payload.node_id})`
+          : `Canlı Yerel Devnet Bağlı (${live.payload.node_id})`,
         networkMode: live.payload.network,
         connectionState: 'CONNECTED_LOCAL_DEVNET',
         peerCountSimulated: live.payload.connected_peers,
         pendingTransactions: 0,
         finalizedHeight: live.payload.finalized_height,
-        rustToolchainNote: `Canlı Rust RPC bağlı (${live.url}); ${live.payload.connected_peers} Noise XX peer aktif.`,
+        rustToolchainNote: live.payload.halted
+          ? `Canlı Rust RPC bağlı (${live.url}), ancak node güvenlik durdurmasında (halted): ${live.payload.halted_reason ?? 'bilinmeyen hata'}.`
+          : `Canlı Rust RPC bağlı (${live.url}); ${live.payload.connected_peers} Noise XX peer aktif.`,
       };
       res.json(envelope(overview, 'LIVE_LOCAL_DEVNET'));
       return;
@@ -630,8 +639,8 @@ async function startServer() {
 
   app.get('/api/v1/blocks/:height', async (req: Request, res: Response) => {
     const h = Number(req.params.height);
-    if (!Number.isInteger(h)) {
-      res.status(400).json({ errorCode: 'INVALID_HEIGHT', message: 'Blok yüksekliği tam sayı olmalıdır.' });
+    if (!Number.isInteger(h) || h < 1) {
+      res.status(400).json({ errorCode: 'INVALID_HEIGHT', message: 'Blok yüksekliği pozitif bir tam sayı olmalıdır.' });
       return;
     }
     const live = await fetchFirstReachable<RustBlockSummary>(`/api/v1/blocks/${h}`);
@@ -761,6 +770,7 @@ async function startServer() {
         const st = await fetchNodeJson<RustNodeStatus>(url, '/status');
         const rpcPort = Number(new URL(url).port || (26657 + idx * 10));
         if (st) {
+          const halted = Boolean(st.halted);
           const p2pPort = Number(st.p2p_listen_addr.split(':').pop() ?? 26656 + idx * 10);
           return {
             id: st.node_id,
@@ -769,8 +779,10 @@ async function startServer() {
             rpcPort,
             peers: st.connected_peer_ids,
             height: st.finalized_height,
-            online: true,
-            status: 'Online (Live Node)',
+            online: !halted,
+            halted,
+            haltedReason: st.halted_reason ?? null,
+            status: halted ? 'Halted (Safety Stop)' : 'Online (Live Node)',
             latestHash: st.latest_finalized_hash,
           };
         }
@@ -782,6 +794,8 @@ async function startServer() {
           peers: [],
           height: 0,
           online: false,
+          halted: false,
+          haltedReason: null,
           status: 'Disconnected',
           latestHash: null,
         };
@@ -804,6 +818,8 @@ async function startServer() {
             viewChanges: live.payload.view_changes,
             rejectedInvalidMessages: live.payload.rejected_invalid_messages,
             rejectedStaleMessages: live.payload.rejected_stale_messages,
+            halted: Boolean(live.payload.halted),
+            haltedReason: live.payload.halted_reason ?? null,
             consensusMaturity: live.payload.consensus_status,
             rpcSource: live.url,
           },
