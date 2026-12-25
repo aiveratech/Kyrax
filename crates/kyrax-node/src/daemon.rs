@@ -1090,7 +1090,10 @@ impl NodeRuntime {
                 VotePhase::Commit,
                 finalized_hash,
             ) {
-                if let Some(header) = self.verified_headers.get(&(height, finalized_hash)).cloned()
+                if let Some(header) = self
+                    .verified_headers
+                    .get(&(height, finalized_hash))
+                    .cloned()
                 {
                     self.commit_finalized_block(
                         height,
@@ -1403,9 +1406,8 @@ impl NodeRuntime {
                     self.rejected_invalid_messages += 1;
                     return;
                 }
-                let expected_proposer = model
-                    .select_proposer_round_robin(height, header_round)
-                    .ok();
+                let expected_proposer =
+                    model.select_proposer_round_robin(height, header_round).ok();
                 if header_round > round
                     || commit_qc.verify(&self.config.chain_id, &model).is_err()
                     || commit_qc.phase != VotePhase::Commit
@@ -1542,7 +1544,10 @@ impl NodeRuntime {
                         }
                     }
                     let bh = prop.proposal.block_hash;
-                    let is_new = self.verified_headers.insert((h, bh), header.clone()).is_none();
+                    let is_new = self
+                        .verified_headers
+                        .insert((h, bh), header.clone())
+                        .is_none();
                     self.active_proposals.insert((h, r), (prop, header));
                     if is_new && self.signed_phases.contains(&(h, r, VotePhase::Prepare)) {
                         if let Err(err) = save_height_state_and_headers(
@@ -1781,8 +1786,12 @@ async fn handle_http_request(
         ("200 OK", "application/json", payload)
     } else if path == "/api/v1/blocks" {
         let guard = runtime.lock().await;
-        let blocks: Vec<RpcBlockSummary> =
-            guard.finalized_blocks.values().rev().map(block_summary).collect();
+        let blocks: Vec<RpcBlockSummary> = guard
+            .finalized_blocks
+            .values()
+            .rev()
+            .map(block_summary)
+            .collect();
         let payload = serde_json::to_string_pretty(&blocks).unwrap_or_else(|_| "[]".to_string());
         ("200 OK", "application/json", payload)
     } else if path == "/api/v1/validators" {
@@ -2558,8 +2567,8 @@ mod daemon_tests {
         let dir = std::env::temp_dir().join(format!("kyrax_daemon_test_{label}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         let store = AtomicFileStorage::open(dir.join("node_state.stg")).unwrap();
-        let validator = ValidatorNode::from_keypair_and_store(chain_id.clone(), kp, &store)
-            .unwrap();
+        let validator =
+            ValidatorNode::from_keypair_and_store(chain_id.clone(), kp, &store).unwrap();
         let p2p_kp = generate_noise_static_keypair().unwrap();
         let p2p_identity = P2pStaticIdentity {
             peer_id: derive_peer_id(&p2p_kp.public),
@@ -2905,9 +2914,7 @@ mod daemon_tests {
         for h in 1..=3u64 {
             let header_round = if h == 2 { 0 } else { 1 };
             let commit_round = 1;
-            let proposer = model
-                .select_proposer_round_robin(h, header_round)
-                .unwrap();
+            let proposer = model.select_proposer_round_robin(h, header_round).unwrap();
             let block_hash =
                 derive_candidate_block_hash(&chain_id, h, header_round, proposer, prev);
             let votes = keys[..3]
@@ -3223,10 +3230,8 @@ mod daemon_tests {
             .map(|i| format!("10.0.{}.{}:26656", i / 250, (i % 250) + 1))
             .chain(["[::]:26656".to_string(), "bad/path:26656".to_string()])
             .collect();
-        runtime.handle_network_message(
-            PeerId("peer_flood".into()),
-            NetworkMessage::PeerList(flood),
-        );
+        runtime
+            .handle_network_message(PeerId("peer_flood".into()), NetworkMessage::PeerList(flood));
         assert_eq!(runtime.known_addrs.len(), MAX_KNOWN_PEER_ADDRS);
         assert!(!runtime.known_addrs.contains("[::]:26656"));
         assert!(!runtime.known_addrs.contains("bad/path:26656"));
