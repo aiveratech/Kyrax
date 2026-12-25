@@ -1,8 +1,9 @@
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { createServer as createViteServer } from 'vite';
 import type {
   ApiEnvelope,
   ConsensusScenarioId,
@@ -515,7 +516,7 @@ async function startServer() {
     next();
   });
   app.use(express.json({ limit: '256kb' }));
-  app.use((err: Error & { status?: number }, _req: Request, res: Response, next: express.NextFunction) => {
+  app.use((err: Error & { status?: number }, _req: Request, res: Response, next: NextFunction) => {
     if (err instanceof SyntaxError && err.status === 400) {
       res.status(400).json({
         errorCode: 'INVALID_JSON',
@@ -524,6 +525,16 @@ async function startServer() {
       return;
     }
     next(err);
+  });
+
+  // Liveness/readiness endpoint for container/Cloud Run health probes
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.status(200).json({
+      status: 'ok',
+      service: 'kyrax-developer-portal',
+      consensusStatus: 'RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Standardized /api/v1/* endpoints: live local Rust node RPC with honest DISCONNECTED/SIMULATED fallback
@@ -890,8 +901,16 @@ async function startServer() {
     res.json(envelope(result));
   });
 
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({
+      errorCode: 'NOT_FOUND',
+      message: 'API endpoint bulunamadı.',
+    });
+  });
+
   const isProduction = process.env.NODE_ENV === 'production';
   if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -899,16 +918,34 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const indexHtml = path.join(distDir, 'index.html');
+    app.use(express.static(distDir, { index: 'index.html' }));
     app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (!fs.existsSync(indexHtml)) {
+        res.status(503).json({
+          errorCode: 'DIST_NOT_BUILT',
+          message: 'Frontend build (dist/index.html) bulunamadı; önce npm run build çalıştırın.',
+        });
+        return;
+      }
+      res.sendFile(indexHtml);
     });
   }
 
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`KYRAX Developer Portal & Simulation API listening on http://localhost:${port}`);
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`KYRAX Developer Portal & Simulation API listening on http://0.0.0.0:${port}`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down KYRAX server...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

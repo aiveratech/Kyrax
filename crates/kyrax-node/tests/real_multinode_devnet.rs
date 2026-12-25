@@ -748,23 +748,23 @@ fn p2p_mutual_discovery_restart_disconnect_wrong_chain_and_persistent_state() {
     let bin = env!("CARGO_BIN_EXE_kyrax-node");
     let mut guard = DevnetGuard::new("kyrax_p2p_regress");
     let mut used = BTreeSet::new();
-    let reserved = reserve_distinct_ports(6, &mut used);
-    let ports: Vec<u16> = reserved.iter().map(port_of).collect();
-    let p2p = [
-        format!("127.0.0.1:{}", ports[0]),
-        format!("127.0.0.1:{}", ports[1]),
-    ];
-    let rpc = [
-        format!("127.0.0.1:{}", ports[2]),
-        format!("127.0.0.1:{}", ports[3]),
-    ];
-    let metrics = [
-        format!("127.0.0.1:{}", ports[4]),
-        format!("127.0.0.1:{}", ports[5]),
-    ];
+    let reserved = reserve_distinct_ports(12, &mut used);
+    let mut p2p = Vec::new();
+    let mut rpc = Vec::new();
+    let mut metrics = Vec::new();
+    for listener in &reserved {
+        let p = port_of(listener);
+        if p2p.len() < 4 {
+            p2p.push(format!("127.0.0.1:{p}"));
+        } else if rpc.len() < 4 {
+            rpc.push(format!("127.0.0.1:{p}"));
+        } else {
+            metrics.push(format!("127.0.0.1:{p}"));
+        }
+    }
 
     let mut specs = Vec::new();
-    for i in 0..2 {
+    for i in 0..4 {
         let node_id = format!("kyrax-reg-{}", i + 1);
         let data_dir = guard.root_dir.join(format!("reg-{}", i + 1));
         fs::create_dir_all(&data_dir).unwrap();
@@ -796,7 +796,7 @@ fn p2p_mutual_discovery_restart_disconnect_wrong_chain_and_persistent_state() {
 
     let genesis = GenesisConfig {
         chain_id: "kyrax-local-devnet-0".to_string(),
-        target_block_time_ms: 200,
+        target_block_time_ms: 250,
         validators: specs
             .iter()
             .map(|s| GenesisValidator {
@@ -814,39 +814,40 @@ fn p2p_mutual_discovery_restart_disconnect_wrong_chain_and_persistent_state() {
     .unwrap();
     drop(reserved);
 
-    // 1. Simultaneous bidirectional mutual dial (A -> B and B -> A)
-    guard.children.push(Some(spawn_node(
-        bin,
-        &specs[0],
-        &genesis_path,
-        &specs[1].p2p_bind,
-        &guard.root_dir,
-    )));
-    guard.children.push(Some(spawn_node(
-        bin,
-        &specs[1],
-        &genesis_path,
-        &specs[0].p2p_bind,
-        &guard.root_dir,
-    )));
+    // 1. Simultaneous bidirectional mutual dial (0 <-> 1) plus discovery across all 4 nodes
+    let boots = [
+        specs[1].p2p_bind.as_str(),
+        specs[0].p2p_bind.as_str(),
+        specs[1].p2p_bind.as_str(),
+        specs[2].p2p_bind.as_str(),
+    ];
+    for (i, spec) in specs.iter().enumerate() {
+        guard.children.push(Some(spawn_node(
+            bin,
+            spec,
+            &genesis_path,
+            boots[i],
+            &guard.root_dir,
+        )));
+    }
 
     wait_until(
         Duration::from_secs(15),
-        "2 nodes establish mutual P2P link under simultaneous dialing and finalize >= 2",
+        "4 nodes establish mutual P2P links under simultaneous dialing and finalize >= 2",
         &guard.root_dir,
         &specs,
         &mut guard.children,
-        &[0, 1],
+        &[0, 1, 2, 3],
         || {
             specs.iter().all(|s| {
                 http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
-                    .map(|st| st.connected_peers == 1 && st.finalized_height >= 2)
+                    .map(|st| st.connected_peers == 3 && st.finalized_height >= 2)
                     .unwrap_or(false)
             })
         },
     );
 
-    // 2. Wrong chain_id connection attempt is rejected without disrupting active peer link
+    // 2. Wrong chain_id connection attempt is rejected without disrupting active peer links
     let wrong_chain = ChainId::new("kyrax-wrong-chain").unwrap();
     let p2p0: SocketAddr = specs[0].p2p_bind.parse().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -869,28 +870,29 @@ fn p2p_mutual_discovery_restart_disconnect_wrong_chain_and_persistent_state() {
         .iter()
         .map(|s| http_get_json(&s.rpc_bind, "/status").unwrap())
         .collect();
-    guard.kill_slot(0);
-    guard.kill_slot(1);
+    guard.kill_all();
 
-    let rotated = reserve_distinct_ports(2, &mut used);
-    specs[0].p2p_bind = format!("127.0.0.1:{}", port_of(&rotated[0]));
-    specs[1].p2p_bind = format!("127.0.0.1:{}", port_of(&rotated[1]));
+    let rotated = reserve_distinct_ports(4, &mut used);
+    for (i, listener) in rotated.iter().enumerate() {
+        specs[i].p2p_bind = format!("127.0.0.1:{}", port_of(listener));
+    }
     drop(rotated);
 
-    guard.children[0] = Some(spawn_node(
-        bin,
-        &specs[0],
-        &genesis_path,
-        &specs[1].p2p_bind,
-        &guard.root_dir,
-    ));
-    guard.children[1] = Some(spawn_node(
-        bin,
-        &specs[1],
-        &genesis_path,
-        &specs[0].p2p_bind,
-        &guard.root_dir,
-    ));
+    let rotated_boots = [
+        specs[1].p2p_bind.clone(),
+        specs[0].p2p_bind.clone(),
+        specs[1].p2p_bind.clone(),
+        specs[2].p2p_bind.clone(),
+    ];
+    for (i, spec) in specs.iter().enumerate() {
+        guard.children[i] = Some(spawn_node(
+            bin,
+            spec,
+            &genesis_path,
+            &rotated_boots[i],
+            &guard.root_dir,
+        ));
+    }
 
     let heights: Vec<u64> = pre_restart.iter().map(|s| s.finalized_height).collect();
     let min_restored_h = *heights.iter().min().unwrap();
@@ -901,12 +903,12 @@ fn p2p_mutual_discovery_restart_disconnect_wrong_chain_and_persistent_state() {
         &guard.root_dir,
         &specs,
         &mut guard.children,
-        &[0, 1],
+        &[0, 1, 2, 3],
         || {
             specs.iter().all(|s| {
                 http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
                     .map(|st| {
-                        st.connected_peers == 1
+                        st.connected_peers == 3
                             && st.finalized_height >= target_next_h
                             && st.watermark.last_height >= min_restored_h
                     })

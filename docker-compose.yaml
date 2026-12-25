@@ -170,6 +170,7 @@ services:
       - .:/app
     command: sh -c "npm ci && npm run build && npm run start"
     environment:
+      - NODE_ENV=production
       - PORT=3000
       - KYRAX_NETWORK=local-devnet
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
