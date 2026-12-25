@@ -456,7 +456,12 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
     let mut part_spec4 = specs[3].clone();
     part_spec3.p2p_bind = format!("127.0.0.1:{}", free_port());
     part_spec4.p2p_bind = format!("127.0.0.1:{}", free_port());
-    guard.children[2] = Some(spawn_node(bin, &part_spec3, &genesis_path, ""));
+    guard.children[2] = Some(spawn_node(
+        bin,
+        &part_spec3,
+        &genesis_path,
+        &part_spec4.p2p_bind,
+    ));
     guard.children[3] = Some(spawn_node(
         bin,
         &part_spec4,
