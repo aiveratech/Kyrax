@@ -43,7 +43,7 @@ jobs:
 
       - name: Compile workspace test binaries
         id: compile_tests
-        if: ${{ !cancelled() && steps.clippy.outcome == 'success' }}
+        if: ${{ !cancelled() }}
         run: |
           set -o pipefail
           cargo test --workspace --all-features --no-run 2>&1 | tee ci-logs/compile-tests.log
@@ -386,6 +386,17 @@ jobs:
               exit 1
             fi
             echo "Verified target_block_time_ms=${node_bt}ms matches both Rust RPC and /shared/genesis.json"
+
+            # Verify all 4 Docker validators report the exact same non-empty genesis_hash
+            gh1=$(curl -fsS --max-time 2 http://127.0.0.1:26657/status | jq -r '.genesis_hash // empty')
+            gh2=$(curl -fsS --max-time 2 http://127.0.0.1:26667/status | jq -r '.genesis_hash // empty')
+            gh3=$(curl -fsS --max-time 2 http://127.0.0.1:26677/status | jq -r '.genesis_hash // empty')
+            gh4=$(curl -fsS --max-time 2 http://127.0.0.1:26687/status | jq -r '.genesis_hash // empty')
+            if [ -z "${gh1}" ] || [ "${gh1}" != "${gh2}" ] || [ "${gh1}" != "${gh3}" ] || [ "${gh1}" != "${gh4}" ]; then
+              echo "Genesis hash mismatch or missing across validators: '${gh1}','${gh2}','${gh3}','${gh4}'"
+              exit 1
+            fi
+            echo "Verified identical genesis_hash=${gh1} across all 4 validators"
 
             # 1. Transition check: LIVE_LOCAL_DEVNET (4/4 validators online)
             live_ok=0

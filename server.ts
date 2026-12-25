@@ -771,16 +771,30 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '256kb' }));
-  app.use((err: Error & { status?: number }, _req: Request, res: Response, next: NextFunction) => {
-    if (err instanceof SyntaxError && err.status === 400) {
-      res.status(400).json({
-        errorCode: 'INVALID_JSON',
-        message: 'İstek gövdesi geçerli bir JSON değil.',
-      });
-      return;
+  app.use(
+    (
+      err: Error & { status?: number; type?: string },
+      _req: Request,
+      res: Response,
+      next: NextFunction
+    ) => {
+      if (err.type === 'entity.too.large' || err.status === 413) {
+        res.status(413).json({
+          errorCode: 'PAYLOAD_TOO_LARGE',
+          message: 'İstek gövdesi izin verilen 256kb sınırını aşıyor.',
+        });
+        return;
+      }
+      if (err instanceof SyntaxError && err.status === 400) {
+        res.status(400).json({
+          errorCode: 'INVALID_JSON',
+          message: 'İstek gövdesi geçerli bir JSON değil.',
+        });
+        return;
+      }
+      next(err);
     }
-    next(err);
-  });
+  );
 
   // Liveness/readiness endpoint for container/Cloud Run health probes
   app.get('/healthz', (_req: Request, res: Response) => {

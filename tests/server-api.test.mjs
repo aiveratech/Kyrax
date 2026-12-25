@@ -424,6 +424,7 @@ test('Verified LIVE_LOCAL_DEVNET keeps unavailable fields null, handles disconne
         halted,
         halted_reason: halted ? 'watermark mismatch' : null,
         target_block_time_ms: blockTimeOverride,
+        genesis_hash: 'abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234',
       })
     )
   );
@@ -705,4 +706,56 @@ test('Bearer token auth, CORS origin checks, and rate limiting protect /api/*', 
     }
   );
   assert.equal(blockedCrossWithPlaceholder.status, 403);
+
+  // Oversized JSON (>256kb) returns structured JSON 413, not HTML error page
+  const bigBody = JSON.stringify({ scenarioId: 'normal', padding: 'x'.repeat(270 * 1024) });
+  const tooLarge = await fetch(`${appUrlPortal.baseUrl}/api/v1/consensus/simulate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: bigBody,
+  });
+  assert.equal(tooLarge.status, 413);
+  assert.equal((await tooLarge.json()).errorCode, 'PAYLOAD_TOO_LARGE');
+
+  // Malformed JSON returns structured JSON 400
+  const badJson = await fetch(`${appUrlPortal.baseUrl}/api/v1/consensus/simulate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{invalid-json',
+  });
+  assert.equal(badJson.status, 400);
+  assert.equal((await badJson.json()).errorCode, 'INVALID_JSON');
+
+  // Explicit KYRAX_TRUST_PROXY=1 honors X-Forwarded-For for rate-limit bucket separation
+  const trustedPortal = await startPortal({ KYRAX_TRUST_PROXY: '1' });
+  t.after(() => trustedPortal.stop());
+  for (let i = 0; i < 30; i++) {
+    const r = await fetch(`${trustedPortal.baseUrl}/api/v1/consensus/simulate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '198.51.100.10',
+      },
+      body: JSON.stringify({ scenarioId: 'normal', totalValidators: 4 }),
+    });
+    assert.equal(r.status, 200);
+  }
+  const clientALimited = await fetch(`${trustedPortal.baseUrl}/api/v1/consensus/simulate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Forwarded-For': '198.51.100.10',
+    },
+    body: JSON.stringify({ scenarioId: 'normal', totalValidators: 4 }),
+  });
+  assert.equal(clientALimited.status, 429);
+  const clientBAllowed = await fetch(`${trustedPortal.baseUrl}/api/v1/consensus/simulate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Forwarded-For': '198.51.100.11',
+    },
+    body: JSON.stringify({ scenarioId: 'normal', totalValidators: 4 }),
+  });
+  assert.equal(clientBAllowed.status, 200);
 });
