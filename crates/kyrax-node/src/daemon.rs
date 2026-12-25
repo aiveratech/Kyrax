@@ -307,7 +307,7 @@ fn block_storage_key(height: BlockHeight) -> Vec<u8> {
 }
 
 fn save_finalized_block(
-    store: &mut AtomicFileStorage,
+    store: &mut dyn StorageBackend,
     record: &FinalizedBlockRecord,
     next_height_state: &HeightConsensusState,
 ) -> Result<(), NodeError> {
@@ -342,7 +342,7 @@ fn save_finalized_block(
 }
 
 fn load_finalized_blocks(
-    store: &AtomicFileStorage,
+    store: &dyn StorageBackend,
     max_height: BlockHeight,
     chain_id: &ChainId,
     model: Option<&QuorumModel>,
@@ -1762,5 +1762,95 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                 guard.progress_consensus();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::*;
+    use kyrax_consensus::{ConsensusVote, QuorumModel, SignedConsensusVote, ValidatorInfo};
+    use kyrax_cryptography::KeyPair;
+    use kyrax_storage::{InMemoryStorage, StorageError};
+
+    struct FailingStorage {
+        inner: InMemoryStorage,
+    }
+
+    impl StorageBackend for FailingStorage {
+        fn get(&self, ns: StorageNamespace, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.get(ns, key)
+        }
+
+        fn apply_batch(&mut self, _ops: Vec<BatchOp>) -> Result<(), StorageError> {
+            Err(StorageError::Io(
+                "deterministic injected persistence failure".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn staged_vote_is_not_installed_when_snapshot_persistence_fails() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let kp = KeyPair::generate();
+        let model = QuorumModel::new(vec![ValidatorInfo {
+            address: kp.public_key().derive_address(),
+            voting_power: 100,
+            active: true,
+        }])
+        .unwrap();
+        let block_hash = Hash256::from_bytes([0x41; 32]);
+        let vote = SignedConsensusVote::sign_with(
+            ConsensusVote {
+                chain_id: chain_id.clone(),
+                height: 1,
+                round: 0,
+                phase: VotePhase::Prepare,
+                block_hash,
+                voter: kp.public_key().derive_address(),
+            },
+            &kp,
+        )
+        .unwrap();
+
+        let original = HeightConsensusState::new(chain_id, 1);
+        let mut staged = original.clone();
+        staged.record_vote(&model, vote).unwrap();
+        assert!(staged.locked_hash == Some(block_hash));
+        assert!(original.locked_hash.is_none());
+
+        let mut storage = FailingStorage {
+            inner: InMemoryStorage::default(),
+        };
+        assert!(matches!(
+            ValidatorNode::save_height_state(&mut storage, &staged),
+            Err(ValidatorError::PersistenceError(_))
+        ));
+    }
+
+    #[test]
+    fn finalization_and_next_height_snapshot_share_failure_boundary() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let record = FinalizedBlockRecord {
+            height: 1,
+            block_hash: Hash256::from_bytes([0x42; 32]),
+            commit_qc: QuorumCertificate {
+                chain_id: chain_id.clone(),
+                height: 1,
+                round: 0,
+                phase: VotePhase::Commit,
+                block_hash: Hash256::from_bytes([0x42; 32]),
+                votes: Vec::new(),
+            },
+        };
+        let next = HeightConsensusState::new(chain_id, 2);
+        let mut storage = FailingStorage {
+            inner: InMemoryStorage::default(),
+        };
+
+        assert!(save_finalized_block(&mut storage, &record, &next).is_err());
+        assert!(storage
+            .get(StorageNamespace::Metadata, kyrax_storage::LATEST_HEIGHT_KEY)
+            .unwrap()
+            .is_none());
     }
 }
