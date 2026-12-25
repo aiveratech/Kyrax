@@ -855,7 +855,6 @@ impl NodeRuntime {
             || commit_qc.verify(&self.config.chain_id, model).is_err()
             || commit_qc.phase != VotePhase::Commit
             || commit_qc.height != height
-            || commit_qc.round != commit_qc.votes.first().map(|v| v.vote.round).unwrap_or(u64::MAX)
         {
             self.halt_consensus("refusing inconsistent finalized block/QC".into());
             return;
