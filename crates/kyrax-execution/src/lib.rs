@@ -419,5 +419,4 @@ mod tests {
         assert_eq!(state.accounts, before.accounts);
         assert_eq!(state.state_root(), before.state_root());
     }
-
 }
