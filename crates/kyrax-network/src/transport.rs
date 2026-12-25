@@ -34,7 +34,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 /// Current wire protocol version validated during encrypted post-Noise handshake.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// v2: header-bound `SyncResponse` (`header_round`, `prev_block_hash`, `proposer`) and
+/// `BlockProposal` (`prev_block_hash`, `header_round`, `header_proposer`).
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Noise XX cipher suite using standard peer-reviewed primitives (Curve25519, ChaCha20-Poly1305, SHA-256).
 pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
@@ -934,6 +936,71 @@ mod tests {
             good.recv_message(None).await.unwrap(),
             NetworkMessage::Pong(77)
         );
+
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn noise_tcp_rejects_old_protocol_version_v1() {
+        let chain_id = test_chain_id();
+        let kp_srv = generate_noise_static_keypair().unwrap();
+        let kp_cli = generate_noise_static_keypair().unwrap();
+
+        let listener = NoiseTcpListener::bind(
+            "127.0.0.1:0",
+            kp_srv.private.clone(),
+            TransportConfig::devnet_default(chain_id.clone()),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            assert_eq!(
+                listener.accept().await.err(),
+                Some(NetworkError::ProtocolVersionMismatch)
+            );
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let params: NoiseParams = NOISE_PATTERN.parse().unwrap();
+        let mut hs = Builder::new(params)
+            .local_private_key(&kp_cli.private)
+            .build_initiator()
+            .unwrap();
+        let mut buf = vec![0u8; NOISE_MAX_WIRE_FRAME];
+        let io_timeout = Duration::from_secs(5);
+
+        let len1 = hs.write_message(&[], &mut buf).unwrap();
+        write_raw_frame(&mut stream, &buf[..len1], NOISE_MAX_WIRE_FRAME, io_timeout)
+            .await
+            .unwrap();
+        let m2 = read_raw_frame(&mut stream, NOISE_MAX_WIRE_FRAME, io_timeout)
+            .await
+            .unwrap();
+        hs.read_message(&m2, &mut buf).unwrap();
+        let len3 = hs.write_message(&[], &mut buf).unwrap();
+        write_raw_frame(&mut stream, &buf[..len3], NOISE_MAX_WIRE_FRAME, io_timeout)
+            .await
+            .unwrap();
+
+        let mut noise = hs.into_transport_mode().unwrap();
+        let old_hs = NetworkMessage::Handshake {
+            protocol_version: 1,
+            chain_id,
+            best_height: 0,
+        };
+        let payload = serialize_message(&old_hs, 1024 * 1024).unwrap();
+        let total_len = (payload.len() as u32).to_be_bytes();
+        let mut cipher = vec![0u8; payload.len() + 64];
+        let w_len = noise.write_message(&total_len, &mut cipher).unwrap();
+        write_raw_frame(&mut stream, &cipher[..w_len], NOISE_MAX_WIRE_FRAME, io_timeout)
+            .await
+            .unwrap();
+        let w_body = noise.write_message(&payload, &mut cipher).unwrap();
+        write_raw_frame(&mut stream, &cipher[..w_body], NOISE_MAX_WIRE_FRAME, io_timeout)
+            .await
+            .unwrap();
 
         srv_task.await.unwrap();
     }

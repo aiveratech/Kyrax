@@ -100,6 +100,10 @@ interface RustNodeStatus {
 
 interface RustBlockSummary {
   height: number;
+  prev_block_hash?: string;
+  round?: number;
+  header_round?: number;
+  header_proposer?: string;
   block_hash: string;
   voter_count: number;
   voters: string[];
@@ -614,11 +618,11 @@ async function startServer() {
     const live = await fetchFirstReachable<RustBlockSummary[]>('/api/v1/blocks');
     if (live && Array.isArray(live.payload)) {
       const mapped: SimulatedBlock[] = live.payload.map((b, idx, arr) => {
-        const nextParent = arr[idx + 1]?.block_hash ?? `0x${'0'.repeat(64)}`;
-        const proposerAddr = b.voters[0] ?? 'unknown';
+        const nextParent = b.prev_block_hash ?? arr[idx + 1]?.block_hash ?? `0x${'0'.repeat(64)}`;
+        const proposerAddr = b.header_proposer ?? b.voters[0] ?? 'unknown';
         return {
           height: b.height,
-          round: b.commit_qc?.round ?? 0,
+          round: b.header_round ?? b.round ?? b.commit_qc?.round ?? 0,
           hash: b.block_hash,
           parentHash: nextParent,
           transactionsRoot: `0x${'0'.repeat(64)}`,
@@ -648,12 +652,12 @@ async function startServer() {
       const b = live.payload;
       const mapped: SimulatedBlock = {
         height: b.height,
-        round: b.commit_qc?.round ?? 0,
+        round: b.header_round ?? b.round ?? b.commit_qc?.round ?? 0,
         hash: b.block_hash,
-        parentHash: `0x${'0'.repeat(64)}`,
+        parentHash: b.prev_block_hash ?? `0x${'0'.repeat(64)}`,
         transactionsRoot: `0x${'0'.repeat(64)}`,
         stateRoot: b.block_hash,
-        proposerAddress: b.voters[0] ?? 'unknown',
+        proposerAddress: b.header_proposer ?? b.voters[0] ?? 'unknown',
         proposerLabel: `QC Voters: ${b.voter_count}`,
         timestamp: new Date().toISOString(),
         txCount: 0,

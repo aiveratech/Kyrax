@@ -10,7 +10,7 @@ use kyrax_node::daemon::{
 use kyrax_node::{GenesisConfig, GenesisValidator};
 use kyrax_types::{ChainId, Hash256};
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -95,9 +95,37 @@ fn http_get_json<T: serde::de::DeserializeOwned>(addr: &str, path: &str) -> Resu
     serde_json::from_str(&body).map_err(|e| format!("JSON parse {path}: {e}; body={body}"))
 }
 
-fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
+fn dump_diagnostics(root_dir: &Path, specs: &[NodeSpec]) {
+    for s in specs {
+        let status = http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
+            .map(|st| {
+                format!(
+                    "peers={} height={} round={} finalized={} halted={:?} reason={:?}",
+                    st.connected_peers,
+                    st.current_height,
+                    st.current_round,
+                    st.finalized_height,
+                    st.halted,
+                    st.halted_reason
+                )
+            })
+            .unwrap_or_else(|e| format!("rpc_err={e}"));
+        let log_path = root_dir.join(format!("{}.stderr.log", s.node_id));
+        let stderr_tail = fs::read_to_string(&log_path)
+            .map(|raw| {
+                let lines: Vec<&str> = raw.lines().collect();
+                let start = lines.len().saturating_sub(15);
+                lines[start..].join(" | ")
+            })
+            .unwrap_or_default();
+        eprintln!("[DIAG {}] {status}; stderr={stderr_tail}", s.node_id);
+    }
+}
+
+fn wait_until<F, D>(timeout: Duration, desc: &str, mut cond: F, on_timeout: D)
 where
     F: FnMut() -> bool,
+    D: FnOnce(),
 {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -106,6 +134,7 @@ where
         }
         std::thread::sleep(Duration::from_millis(75));
     }
+    on_timeout();
     panic!("Timed out after {timeout:?} waiting for: {desc}");
 }
 
@@ -120,7 +149,15 @@ struct NodeSpec {
     identity: NodeIdentitySummary,
 }
 
-fn spawn_node(bin: &str, spec: &NodeSpec, genesis_path: &Path, bootstrap: &str) -> Child {
+fn spawn_node(
+    bin: &str,
+    spec: &NodeSpec,
+    genesis_path: &Path,
+    bootstrap: &str,
+    log_dir: &Path,
+) -> Child {
+    let stderr_path = log_dir.join(format!("{}.stderr.log", spec.node_id));
+    let stderr_file = File::create(&stderr_path).expect("create node stderr log");
     Command::new(bin)
         .env("KYRAX_NODE_ID", &spec.node_id)
         .env("KYRAX_NETWORK", "local-devnet")
@@ -139,7 +176,7 @@ fn spawn_node(bin: &str, spec: &NodeSpec, genesis_path: &Path, bootstrap: &str) 
         .env("KYRAX_MAX_HEIGHT", "30")
         .env("KYRAX_LOG_LEVEL", "warn")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .unwrap_or_else(|e| panic!("failed spawning {}: {e}", spec.node_id))
 }
@@ -231,7 +268,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
         let boot = if i == 0 { "" } else { p2p[i - 1].as_str() };
         guard
             .children
-            .push(Some(spawn_node(bin, spec, &genesis_path, boot)));
+            .push(Some(spawn_node(bin, spec, &genesis_path, boot, &guard.root_dir)));
     }
 
     wait_until(
@@ -244,6 +281,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs),
     );
 
     // Verify all 6 required RPC endpoints (/health, /status, /api/v1/blocks, /api/v1/validators, /api/v1/peers, /metrics)
@@ -306,12 +344,19 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs[..3]),
     );
     let h3_hash = http_get_json::<RpcBlockSummary>(&specs[0].rpc_bind, "/api/v1/blocks/3")
         .unwrap()
         .block_hash;
 
-    guard.children[3] = Some(spawn_node(bin, &specs[3], &genesis_path, &p2p[0]));
+    guard.children[3] = Some(spawn_node(
+        bin,
+        &specs[3],
+        &genesis_path,
+        &p2p[0],
+        &guard.root_dir,
+    ));
     wait_until(
         Duration::from_secs(20),
         "restarted node-4 reconnects, preserves watermark, and syncs height 3",
@@ -324,6 +369,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
                 })
                 .unwrap_or(false)
         },
+        || dump_diagnostics(&guard.root_dir, &specs),
     );
     let h3_node4 = http_get_json::<RpcBlockSummary>(&specs[3].rpc_bind, "/api/v1/blocks/3")
         .unwrap()
@@ -450,6 +496,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs[..2]),
     );
 
     let mut part_spec3 = specs[2].clone();
@@ -461,12 +508,14 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
         &part_spec3,
         &genesis_path,
         &part_spec4.p2p_bind,
+        &guard.root_dir,
     ));
     guard.children[3] = Some(spawn_node(
         bin,
         &part_spec4,
         &genesis_path,
         &part_spec3.p2p_bind,
+        &guard.root_dir,
     ));
     wait_until(
         Duration::from_secs(30),
@@ -478,6 +527,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs[2..]),
     );
 
     // Snapshot every certificate already known anywhere in the four-node network
@@ -532,8 +582,20 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
     let target_heal_h = part_h_a.into_iter().chain(part_h_b).max().unwrap() + 1;
     guard.kill_slot(2);
     guard.kill_slot(3);
-    guard.children[2] = Some(spawn_node(bin, &specs[2], &genesis_path, &p2p[0]));
-    guard.children[3] = Some(spawn_node(bin, &specs[3], &genesis_path, &p2p[1]));
+    guard.children[2] = Some(spawn_node(
+        bin,
+        &specs[2],
+        &genesis_path,
+        &p2p[0],
+        &guard.root_dir,
+    ));
+    guard.children[3] = Some(spawn_node(
+        bin,
+        &specs[3],
+        &genesis_path,
+        &p2p[1],
+        &guard.root_dir,
+    ));
 
     wait_until(
         Duration::from_secs(25),
@@ -545,6 +607,7 @@ fn real_multinode_devnet_all_twelve_scenarios_and_rpc_endpoints() {
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs),
     );
 
     let mut heal_hashes = BTreeSet::new();

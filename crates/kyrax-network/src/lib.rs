@@ -28,6 +28,12 @@ use thiserror::Error;
 pub struct PeerId(pub String);
 
 /// Versioned wire message taxonomy.
+///
+/// Compatibility strategy: payloads use non-self-describing `bincode` fixint encoding.
+/// Incompatible layout changes MUST bump `PROTOCOL_VERSION` (currently `2`) so nodes fail
+/// closed during the post-Noise `Handshake` with `NetworkError::ProtocolVersionMismatch`.
+/// Devnet upgrades across protocol versions require a coordinated restart; rolling mixed-version
+/// upgrades are unsupported until a self-describing envelope format is adopted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkMessage {
     Handshake {
@@ -45,7 +51,12 @@ pub enum NetworkMessage {
         height: BlockHeight,
         block_hash: Hash256,
     },
-    BlockProposal(SignedProposal),
+    BlockProposal {
+        proposal: SignedProposal,
+        prev_block_hash: Hash256,
+        header_round: Round,
+        header_proposer: kyrax_types::Address,
+    },
     ConsensusVote(SignedConsensusVote),
     ViewChange(SignedViewChange),
     NewView(SignedNewView),
@@ -58,6 +69,7 @@ pub enum NetworkMessage {
         height: BlockHeight,
         prev_block_hash: Hash256,
         round: Round,
+        header_round: Round,
         proposer: kyrax_types::Address,
         block_hash: Hash256,
         commit_qc: QuorumCertificate,
@@ -477,5 +489,70 @@ mod tests {
             .is_ok());
         buf.prune_below(10, 3);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn malformed_sync_response_deserialization_fails_closed() {
+        use bincode::Options;
+        let chain_id = test_chain_id();
+        let kp = KeyPair::generate();
+        let proposer = kp.public_key().derive_address();
+        let block_hash = Hash256::from_bytes([0x55; 32]);
+        let vote = SignedConsensusVote::sign_with(
+            ConsensusVote {
+                chain_id: chain_id.clone(),
+                height: 1,
+                round: 1,
+                phase: VotePhase::Commit,
+                block_hash,
+                voter: proposer,
+            },
+            &kp,
+        )
+        .unwrap();
+        let msg = NetworkMessage::SyncResponse {
+            height: 1,
+            prev_block_hash: Hash256::ZERO,
+            round: 1,
+            header_round: 0,
+            proposer,
+            block_hash,
+            commit_qc: QuorumCertificate {
+                chain_id,
+                height: 1,
+                round: 1,
+                phase: VotePhase::Commit,
+                block_hash,
+                votes: vec![vote],
+            },
+        };
+        let encoded = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(2 * 1024 * 1024)
+            .serialize(&msg)
+            .unwrap();
+        assert!(encoded.len() > 16);
+        let truncated = &encoded[..encoded.len() - 5];
+        assert!(bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(2 * 1024 * 1024)
+            .deserialize::<NetworkMessage>(truncated)
+            .is_err());
+
+        let mut garbage = vec![0u8; 32];
+        garbage[0] = 11; // SyncResponse variant tag with truncated invalid body
+        assert!(bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(2 * 1024 * 1024)
+            .deserialize::<NetworkMessage>(&garbage)
+            .is_err());
+
+        // Round-trip matches exact origin header vs commit round
+        let decoded: NetworkMessage = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(2 * 1024 * 1024)
+            .deserialize(&encoded)
+            .unwrap();
+        assert_eq!(decoded, msg);
     }
 }

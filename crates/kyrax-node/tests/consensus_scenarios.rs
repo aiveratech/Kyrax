@@ -11,7 +11,7 @@ use kyrax_node::{GenesisConfig, GenesisValidator};
 use kyrax_types::{ChainId, Hash256};
 use kyrax_validator::{FileKeyManager, KeyManager};
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -80,9 +80,10 @@ fn http_status(addr: &str) -> Result<NodeRpcStatus, String> {
     serde_json::from_str(body).map_err(|e| format!("{e}"))
 }
 
-fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
+fn wait_until<F, D>(timeout: Duration, desc: &str, mut cond: F, on_timeout: D)
 where
     F: FnMut() -> bool,
+    D: FnOnce(),
 {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -91,6 +92,7 @@ where
         }
         std::thread::sleep(Duration::from_millis(75));
     }
+    on_timeout();
     panic!("Timed out waiting for: {desc}");
 }
 
@@ -106,7 +108,36 @@ struct NodeSpec {
     identity: NodeIdentitySummary,
 }
 
-fn spawn_node(bin: &str, spec: &NodeSpec, genesis_path: &Path) -> Child {
+fn dump_diagnostics(root_dir: &Path, specs: &[NodeSpec]) {
+    for s in specs {
+        let status = http_status(&s.rpc_bind)
+            .map(|st| {
+                format!(
+                    "peers={} height={} round={} finalized={} halted={:?} reason={:?}",
+                    st.connected_peers,
+                    st.current_height,
+                    st.current_round,
+                    st.finalized_height,
+                    st.halted,
+                    st.halted_reason
+                )
+            })
+            .unwrap_or_else(|e| format!("rpc_err={e}"));
+        let log_path = root_dir.join(format!("{}.stderr.log", s.node_id));
+        let stderr_tail = fs::read_to_string(&log_path)
+            .map(|raw| {
+                let lines: Vec<&str> = raw.lines().collect();
+                let start = lines.len().saturating_sub(15);
+                lines[start..].join(" | ")
+            })
+            .unwrap_or_default();
+        eprintln!("[DIAG {}] {status}; stderr={stderr_tail}", s.node_id);
+    }
+}
+
+fn spawn_node(bin: &str, spec: &NodeSpec, genesis_path: &Path, log_dir: &Path) -> Child {
+    let stderr_path = log_dir.join(format!("{}.stderr.log", spec.node_id));
+    let stderr_file = File::create(&stderr_path).expect("create node stderr log");
     Command::new(bin)
         .env("KYRAX_NODE_ID", &spec.node_id)
         .env("KYRAX_NETWORK", "local-devnet")
@@ -125,7 +156,7 @@ fn spawn_node(bin: &str, spec: &NodeSpec, genesis_path: &Path) -> Child {
         .env("KYRAX_MAX_HEIGHT", "20")
         .env("KYRAX_LOG_LEVEL", "warn")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .expect("spawn node")
 }
@@ -215,7 +246,7 @@ fn two_validator_disconnect_halts_safely_and_byzantine_equivocation_rejected_ove
     for spec in &specs {
         guard
             .children
-            .push(Some(spawn_node(bin, spec, &genesis_path)));
+            .push(Some(spawn_node(bin, spec, &genesis_path, &guard.root_dir)));
     }
 
     wait_until(
@@ -228,6 +259,7 @@ fn two_validator_disconnect_halts_safely_and_byzantine_equivocation_rejected_ove
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs),
     );
 
     // Test Scenario 5 & 7 over live Noise XX TCP against node-1:
@@ -277,9 +309,14 @@ fn two_validator_disconnect_halts_safely_and_byzantine_equivocation_rejected_ove
             proposer_public_key: owner_km.public_key(),
             signature: prop_sig,
         };
-        conn.send_message(&NetworkMessage::BlockProposal(stale_prop))
-            .await
-            .unwrap();
+        conn.send_message(&NetworkMessage::BlockProposal {
+            proposal: stale_prop,
+            prev_block_hash: Hash256::ZERO,
+            header_round: 0,
+            header_proposer: owner_km.address(),
+        })
+        .await
+        .unwrap();
 
         // Equivocation: two conflicting Prepare votes for future slot `(cur_h + 2, round = 2)` on node-4's key
         let hash_a = Hash256::from_bytes([0xa1; 32]);
@@ -378,6 +415,7 @@ fn two_validator_disconnect_halts_safely_and_byzantine_equivocation_rejected_ove
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs[..2]),
     );
 
     let halted_h1 = http_status(&specs[0].rpc_bind).unwrap().finalized_height;
@@ -395,7 +433,7 @@ fn two_validator_disconnect_halts_safely_and_byzantine_equivocation_rejected_ove
     );
 
     // Bring node-3 back online -> 3/4 (300 >= 267) quorum restored -> consensus MUST resume
-    guard.children[2] = Some(spawn_node(bin, &specs[2], &genesis_path));
+    guard.children[2] = Some(spawn_node(bin, &specs[2], &genesis_path, &guard.root_dir));
     wait_until(
         Duration::from_secs(30),
         "liveness resumes once 3rd validator reconnects",
@@ -406,6 +444,7 @@ fn two_validator_disconnect_halts_safely_and_byzantine_equivocation_rejected_ove
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs[..3]),
     );
     println!(
         "Scenario 4 verified: halted safely at height={} with 2/4 online, resumed to height={} when 3rd joined",

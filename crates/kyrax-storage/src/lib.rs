@@ -20,6 +20,7 @@ pub const LATEST_HEIGHT_KEY: &[u8] = b"meta:latest_height";
 pub const LATEST_STATE_ROOT_KEY: &[u8] = b"meta:latest_state_root";
 pub const VALIDATOR_WATERMARK_KEY: &[u8] = b"validator:signing_watermark";
 pub const CONSENSUS_HEIGHT_STATE_KEY: &[u8] = b"consensus:height_state";
+pub const CONSENSUS_HEADER_META_KEY: &[u8] = b"consensus:header_meta";
 
 const FILE_MAGIC: &[u8; 8] = b"KYXSTG01";
 const CHECKSUM_LEN: usize = 32;
