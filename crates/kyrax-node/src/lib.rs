@@ -77,8 +77,7 @@ pub fn is_valid_peer_addr(addr: &str) -> bool {
     let Some((host, port_str)) = trimmed.rsplit_once(':') else {
         return false;
     };
-    if host.is_empty() || host.len() > 253 || host == "0.0.0.0" || host == "::" || host == "[::]"
-    {
+    if host.is_empty() || host.len() > 253 || host == "0.0.0.0" || host == "::" || host == "[::]" {
         return false;
     }
     if !host

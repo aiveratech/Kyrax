@@ -62,14 +62,12 @@ impl DeterministicState {
             return Err(ExecutionError::ChainIdMismatch);
         }
 
-        let sender_entry = self
-            .accounts
-            .get(&tx.payload.sender)
-            .copied()
-            .unwrap_or_default();
-        if tx.payload.nonce != sender_entry.nonce {
+        let sender_acct = self.accounts.get(&tx.payload.sender);
+        let sender_nonce = sender_acct.map_or(0, |a| a.nonce);
+        let sender_balance = sender_acct.map_or(0, |a| a.balance);
+        if tx.payload.nonce != sender_nonce {
             return Err(ExecutionError::InvalidNonce {
-                expected: sender_entry.nonce,
+                expected: sender_nonce,
                 actual: tx.payload.nonce,
             });
         }
@@ -80,24 +78,24 @@ impl DeterministicState {
             .checked_add(tx.payload.fee_unit)
             .ok_or(ExecutionError::ArithmeticOverflow)?;
 
-        if sender_entry.balance < total_debit {
+        if sender_balance < total_debit {
             return Err(ExecutionError::InsufficientBalance);
         }
 
+        let next_nonce = sender_nonce
+            .checked_add(1)
+            .ok_or(ExecutionError::ArithmeticOverflow)?;
+
         // Pre-check recipient addition before mutating sender so failed tx leaves state untouched
-        let recipient_current = self
-            .accounts
-            .get(&tx.payload.recipient)
-            .map(|a| a.balance)
-            .unwrap_or(0);
         let recipient_after = if tx.payload.sender == tx.payload.recipient {
-            self.accounts
-                .get(&tx.payload.sender)
-                .map(|a| a.balance - total_debit)
-                .unwrap_or(0)
+            (sender_balance - total_debit)
                 .checked_add(tx.payload.amount)
                 .ok_or(ExecutionError::ArithmeticOverflow)?
         } else {
+            let recipient_current = self
+                .accounts
+                .get(&tx.payload.recipient)
+                .map_or(0, |a| a.balance);
             recipient_current
                 .checked_add(tx.payload.amount)
                 .ok_or(ExecutionError::ArithmeticOverflow)?
@@ -105,11 +103,8 @@ impl DeterministicState {
 
         // Commit sender debit and nonce increment
         let sender_mut = self.accounts.entry(tx.payload.sender).or_default();
-        sender_mut.balance -= total_debit;
-        sender_mut.nonce = sender_mut
-            .nonce
-            .checked_add(1)
-            .ok_or(ExecutionError::ArithmeticOverflow)?;
+        sender_mut.balance = sender_balance - total_debit;
+        sender_mut.nonce = next_nonce;
 
         // Commit recipient credit
         let recipient_mut = self.accounts.entry(tx.payload.recipient).or_default();

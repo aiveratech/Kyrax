@@ -195,10 +195,7 @@ mod tests {
 
         let mut single_leaf_bad_idx = generate_merkle_proof(&leaves[..1], 0).unwrap();
         single_leaf_bad_idx.leaf_index = 1;
-        assert!(!verify_merkle_proof(
-            &single_leaf_bad_idx,
-            &compute_merkle_root(&leaves[..1])
-        ));
+        assert!(!verify_merkle_proof(&single_leaf_bad_idx, &compute_merkle_root(&leaves[..1])));
     }
 
     #[test]

@@ -1544,11 +1544,7 @@ impl NodeRuntime {
                     let bh = prop.proposal.block_hash;
                     let is_new = self.verified_headers.insert((h, bh), header.clone()).is_none();
                     self.active_proposals.insert((h, r), (prop, header));
-                    if is_new
-                        && self
-                            .signed_phases
-                            .contains(&(h, r, VotePhase::Prepare))
-                    {
+                    if is_new && self.signed_phases.contains(&(h, r, VotePhase::Prepare)) {
                         if let Err(err) = save_height_state_and_headers(
                             &mut self.store,
                             &self.hstate,
@@ -2273,10 +2269,9 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                                     tx: writer_tx.clone(),
                                 },
                             );
-                            if let Some(adv_addr) = effective_p2p_advertise_addr(
-                                &guard.config,
-                                guard.p2p_listen_addr,
-                            ) {
+                            if let Some(adv_addr) =
+                                effective_p2p_advertise_addr(&guard.config, guard.p2p_listen_addr)
+                            {
                                 let _ = writer_tx.try_send(NetworkMessage::PeerAnnounce {
                                     listen_addr: adv_addr,
                                     peer_id: guard.p2p_identity.peer_id.clone(),
@@ -3058,7 +3053,7 @@ mod daemon_tests {
         runtime
             .peers
             .insert(peer_id.clone(), PeerHandle { conn_id: 1, tx });
-        runtime.halt_consensus("injected persistence error");
+        runtime.halt_consensus("injected persistence error".into());
         let before_state = runtime.hstate.to_bytes().unwrap();
 
         runtime.progress_consensus();
@@ -3148,7 +3143,10 @@ mod daemon_tests {
             Some(model.clone()),
             0,
         );
-        runtime.hstate.advance_round(1, Some(prepare_qc), &model).unwrap();
+        runtime
+            .hstate
+            .advance_round(1, Some(prepare_qc), &model)
+            .unwrap();
         assert_eq!(runtime.hstate.current_round, 1);
         assert_eq!(runtime.hstate.locked_hash, Some(locked_hash));
         assert!(runtime.verified_headers.is_empty());
@@ -3198,13 +3196,8 @@ mod daemon_tests {
     #[test]
     fn peer_discovery_rejects_unspecified_and_caps_known_addrs() {
         let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
-        let (mut runtime, dir) = build_test_runtime(
-            "peer_addr_guard",
-            chain_id,
-            KeyPair::generate(),
-            None,
-            0,
-        );
+        let (mut runtime, dir) =
+            build_test_runtime("peer_addr_guard", chain_id, KeyPair::generate(), None, 0);
         runtime.config.p2p_advertise_addr = Some("kyrax-node-1:26656".to_string());
 
         runtime.handle_network_message(
