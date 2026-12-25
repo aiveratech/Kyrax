@@ -994,13 +994,23 @@ mod tests {
         let total_len = (payload.len() as u32).to_be_bytes();
         let mut cipher = vec![0u8; payload.len() + 64];
         let w_len = noise.write_message(&total_len, &mut cipher).unwrap();
-        write_raw_frame(&mut stream, &cipher[..w_len], NOISE_MAX_WIRE_FRAME, io_timeout)
-            .await
-            .unwrap();
+        write_raw_frame(
+            &mut stream,
+            &cipher[..w_len],
+            NOISE_MAX_WIRE_FRAME,
+            io_timeout,
+        )
+        .await
+        .unwrap();
         let w_body = noise.write_message(&payload, &mut cipher).unwrap();
-        write_raw_frame(&mut stream, &cipher[..w_body], NOISE_MAX_WIRE_FRAME, io_timeout)
-            .await
-            .unwrap();
+        write_raw_frame(
+            &mut stream,
+            &cipher[..w_body],
+            NOISE_MAX_WIRE_FRAME,
+            io_timeout,
+        )
+        .await
+        .unwrap();
 
         srv_task.await.unwrap();
     }
