@@ -52,6 +52,22 @@ pub const DEFAULT_P2P_KEY_FILE: &str = "p2p_static.key";
 const P2P_KEY_MAGIC: &[u8; 8] = b"KYXP2P01";
 const P2P_KEY_RAW_LEN: usize = 64; // 32-byte private || 32-byte public
 const P2P_KEY_TOTAL_LEN: usize = P2P_KEY_MAGIC.len() + 32 + P2P_KEY_RAW_LEN;
+const MAX_KNOWN_PEER_ADDRS: usize = 256;
+
+fn effective_p2p_advertise_addr(config: &NodeConfig, listen_addr: SocketAddr) -> Option<String> {
+    if let Some(adv) = &config.p2p_advertise_addr {
+        let trimmed = adv.trim();
+        if crate::is_valid_peer_addr(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+    if listen_addr.ip().is_unspecified() {
+        None
+    } else {
+        Some(listen_addr.to_string())
+    }
+}
 
 /// Non-secret node identity summary printed by `--init-keys-only`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -787,6 +803,15 @@ impl NodeRuntime {
             .unwrap_or(Hash256::ZERO)
     }
 
+    fn is_self_p2p_addr(&self, addr: &str) -> bool {
+        addr == self.p2p_listen_addr.to_string()
+            || self
+                .config
+                .p2p_advertise_addr
+                .as_deref()
+                .is_some_and(|adv| adv == addr)
+    }
+
     fn try_sign_and_record_vote(
         &mut self,
         height: BlockHeight,
@@ -1293,24 +1318,31 @@ impl NodeRuntime {
                 listen_addr,
                 peer_id,
             } => {
-                if peer_id != self.p2p_identity.peer_id
-                    && listen_addr != self.p2p_listen_addr.to_string()
-                    && !listen_addr.trim().is_empty()
-                {
-                    let is_new = self.known_addrs.insert(listen_addr.clone());
-                    self.peer_listen_addrs.insert(peer_id, listen_addr);
-                    if is_new {
-                        let list: Vec<String> = self.known_addrs.iter().cloned().collect();
-                        self.broadcast(NetworkMessage::PeerList(list));
+                let trimmed = listen_addr.trim();
+                if peer_id != self.p2p_identity.peer_id && !trimmed.is_empty() {
+                    if !crate::is_valid_peer_addr(trimmed) {
+                        self.rejected_invalid_messages += 1;
+                    } else if !self.is_self_p2p_addr(trimmed) {
+                        let addr_owned = trimmed.to_string();
+                        self.peer_listen_addrs.insert(peer_id, addr_owned.clone());
+                        if self.known_addrs.len() < MAX_KNOWN_PEER_ADDRS
+                            && self.known_addrs.insert(addr_owned)
+                        {
+                            let list: Vec<String> = self.known_addrs.iter().cloned().collect();
+                            self.broadcast(NetworkMessage::PeerList(list));
+                        }
                     }
                 }
             }
             NetworkMessage::PeerList(addrs) => {
                 let mut added = false;
-                for addr in addrs {
+                for addr in addrs.into_iter().take(MAX_KNOWN_PEER_ADDRS) {
+                    if self.known_addrs.len() >= MAX_KNOWN_PEER_ADDRS {
+                        break;
+                    }
                     let trimmed = addr.trim();
-                    if !trimmed.is_empty()
-                        && trimmed != self.p2p_listen_addr.to_string()
+                    if crate::is_valid_peer_addr(trimmed)
+                        && !self.is_self_p2p_addr(trimmed)
                         && self.known_addrs.insert(trimmed.to_string())
                     {
                         added = true;
@@ -1438,9 +1470,7 @@ impl NodeRuntime {
                 }
                 let h = prop.proposal.height;
                 let r = prop.proposal.round;
-                if h < self.hstate.height
-                    || (h == self.hstate.height && r < self.hstate.current_round)
-                {
+                if h < self.hstate.height {
                     self.rejected_stale_messages += 1;
                     return;
                 }
@@ -1484,6 +1514,26 @@ impl NodeRuntime {
                     self.rejected_invalid_messages += 1;
                     return;
                 }
+                if h == self.hstate.height && r < self.hstate.current_round {
+                    let bh = prop.proposal.block_hash;
+                    if self.hstate.locked_hash == Some(bh)
+                        && !self.verified_headers.contains_key(&(h, bh))
+                    {
+                        self.verified_headers.insert((h, bh), header);
+                        if let Err(err) = save_height_state_and_headers(
+                            &mut self.store,
+                            &self.hstate,
+                            &self.verified_headers,
+                        ) {
+                            self.halt_consensus(format!(
+                                "persist recovered locked header state: {err}"
+                            ));
+                        }
+                    } else {
+                        self.rejected_stale_messages += 1;
+                    }
+                    return;
+                }
                 if h == self.hstate.height && r == self.hstate.current_round {
                     if let Some(locked) = self.hstate.locked_hash {
                         if prop.proposal.block_hash != locked {
@@ -1492,8 +1542,22 @@ impl NodeRuntime {
                         }
                     }
                     let bh = prop.proposal.block_hash;
-                    self.verified_headers.insert((h, bh), header.clone());
+                    let is_new = self.verified_headers.insert((h, bh), header.clone()).is_none();
                     self.active_proposals.insert((h, r), (prop, header));
+                    if is_new
+                        && self
+                            .signed_phases
+                            .contains(&(h, r, VotePhase::Prepare))
+                    {
+                        if let Err(err) = save_height_state_and_headers(
+                            &mut self.store,
+                            &self.hstate,
+                            &self.verified_headers,
+                        ) {
+                            self.halt_consensus(format!("persist verified header state: {err}"));
+                            return;
+                        }
+                    }
                     self.try_sign_and_record_vote(h, r, VotePhase::Prepare, bh);
                 } else if h <= self.hstate.height.saturating_add(4) {
                     let bh = prop.proposal.block_hash;
@@ -1955,9 +2019,17 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     };
 
     let mut known_addrs = BTreeSet::new();
+    let self_adv = effective_p2p_advertise_addr(&cfg, p2p_listen_addr);
     for peer in &cfg.bootstrap_peers {
-        if peer != &p2p_listen_addr.to_string() && !peer.trim().is_empty() {
-            known_addrs.insert(peer.clone());
+        let trimmed = peer.trim();
+        if known_addrs.len() >= MAX_KNOWN_PEER_ADDRS {
+            break;
+        }
+        if crate::is_valid_peer_addr(trimmed)
+            && trimmed != p2p_listen_addr.to_string()
+            && self_adv.as_deref() != Some(trimmed)
+        {
+            known_addrs.insert(trimmed.to_string());
         }
     }
 
@@ -2120,11 +2192,10 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                         .keys()
                         .filter_map(|pid| guard.peer_listen_addrs.get(pid).cloned())
                         .collect();
-                    let self_addr = guard.p2p_listen_addr.to_string();
                     let mut candidates = Vec::new();
                     let known: Vec<String> = guard.known_addrs.iter().cloned().collect();
                     for addr in known {
-                        if addr != self_addr
+                        if !guard.is_self_p2p_addr(&addr)
                             && !connected_addrs.contains(&addr)
                             && !guard.dialing_addrs.contains(&addr)
                         {
@@ -2202,10 +2273,15 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                                     tx: writer_tx.clone(),
                                 },
                             );
-                            let _ = writer_tx.try_send(NetworkMessage::PeerAnnounce {
-                                listen_addr: guard.p2p_listen_addr.to_string(),
-                                peer_id: guard.p2p_identity.peer_id.clone(),
-                            });
+                            if let Some(adv_addr) = effective_p2p_advertise_addr(
+                                &guard.config,
+                                guard.p2p_listen_addr,
+                            ) {
+                                let _ = writer_tx.try_send(NetworkMessage::PeerAnnounce {
+                                    listen_addr: adv_addr,
+                                    peer_id: guard.p2p_identity.peer_id.clone(),
+                                });
+                            }
                             // Never sync or replay consensus state after a safety-critical halt.
                             if guard.halted_reason.is_some() {
                                 continue;
@@ -2943,9 +3019,10 @@ mod daemon_tests {
         bad_headers.insert(
             (1, valid_hash),
             VerifiedBlockHeader {
+                height: 1,
                 prev_block_hash: Hash256::from_bytes([0xee; 32]),
                 header_round: 0,
-                proposer: p0,
+                header_proposer: p0,
                 block_hash: valid_hash,
             },
         );
@@ -3015,6 +3092,151 @@ mod daemon_tests {
 
         runtime.handle_network_message(peer_id, NetworkMessage::Ping(777));
         assert!(matches!(rx.try_recv(), Ok(NetworkMessage::Pong(777))));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_node_recovers_missing_header_from_stale_round_proposal_without_voting_stale() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate()).collect();
+        let model = QuorumModel::new(
+            keys.iter()
+                .map(|kp| ValidatorInfo {
+                    address: kp.public_key().derive_address(),
+                    voting_power: 100,
+                    active: true,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let p0 = model.select_proposer_round_robin(1, 0).unwrap();
+        let p0_key = keys
+            .iter()
+            .find(|k| k.public_key().derive_address() == p0)
+            .unwrap();
+        let locked_hash = derive_candidate_block_hash(&chain_id, 1, 0, p0, Hash256::ZERO);
+        let prepare_qc = QuorumCertificate {
+            chain_id: chain_id.clone(),
+            height: 1,
+            round: 0,
+            phase: VotePhase::Prepare,
+            block_hash: locked_hash,
+            votes: keys[..3]
+                .iter()
+                .map(|kp| {
+                    SignedConsensusVote::sign_with(
+                        ConsensusVote {
+                            chain_id: chain_id.clone(),
+                            height: 1,
+                            round: 0,
+                            phase: VotePhase::Prepare,
+                            block_hash: locked_hash,
+                            voter: kp.public_key().derive_address(),
+                        },
+                        kp,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        };
+
+        let (mut runtime, dir) = build_test_runtime(
+            "recover_locked_hdr",
+            chain_id.clone(),
+            keys[3].clone(),
+            Some(model.clone()),
+            0,
+        );
+        runtime.hstate.advance_round(1, Some(prepare_qc), &model).unwrap();
+        assert_eq!(runtime.hstate.current_round, 1);
+        assert_eq!(runtime.hstate.locked_hash, Some(locked_hash));
+        assert!(runtime.verified_headers.is_empty());
+
+        // Late canonical round-0 BlockProposal recovers verified_headers for the locked block
+        // WITHOUT voting again for stale round 0.
+        let r0_prop = SignedProposal::sign_with(
+            kyrax_consensus::BlockProposal {
+                chain_id: chain_id.clone(),
+                height: 1,
+                round: 0,
+                block_hash: locked_hash,
+                proposer: p0,
+                justification_qc: None,
+            },
+            p0_key,
+        )
+        .unwrap();
+        runtime.handle_network_message(
+            PeerId("peer_p0".into()),
+            NetworkMessage::BlockProposal {
+                proposal: r0_prop,
+                prev_block_hash: Hash256::ZERO,
+                header_round: 0,
+                header_proposer: p0,
+            },
+        );
+        assert!(runtime.verified_headers.contains_key(&(1, locked_hash)));
+        assert!(runtime.latest_own_signed_vote.is_none());
+        assert_eq!(runtime.rejected_stale_messages, 0);
+
+        let reloaded = load_verified_headers(
+            &runtime.store,
+            1,
+            Hash256::ZERO,
+            1,
+            Some(locked_hash),
+            &chain_id,
+            Some(&model),
+        )
+        .unwrap();
+        assert!(reloaded.contains_key(&(1, locked_hash)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_discovery_rejects_unspecified_and_caps_known_addrs() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let (mut runtime, dir) = build_test_runtime(
+            "peer_addr_guard",
+            chain_id,
+            KeyPair::generate(),
+            None,
+            0,
+        );
+        runtime.config.p2p_advertise_addr = Some("kyrax-node-1:26656".to_string());
+
+        runtime.handle_network_message(
+            PeerId("peer_wildcard".into()),
+            NetworkMessage::PeerAnnounce {
+                listen_addr: "0.0.0.0:26656".to_string(),
+                peer_id: PeerId("peer_wildcard".into()),
+            },
+        );
+        assert_eq!(runtime.rejected_invalid_messages, 1);
+        assert!(runtime.known_addrs.is_empty());
+
+        runtime.handle_network_message(
+            PeerId("peer_self_adv".into()),
+            NetworkMessage::PeerAnnounce {
+                listen_addr: "kyrax-node-1:26656".to_string(),
+                peer_id: PeerId("peer_self_adv".into()),
+            },
+        );
+        assert!(runtime.known_addrs.is_empty());
+
+        let flood: Vec<String> = (1..=400)
+            .map(|i| format!("10.0.{}.{}:26656", i / 250, (i % 250) + 1))
+            .chain(["[::]:26656".to_string(), "bad/path:26656".to_string()])
+            .collect();
+        runtime.handle_network_message(
+            PeerId("peer_flood".into()),
+            NetworkMessage::PeerList(flood),
+        );
+        assert_eq!(runtime.known_addrs.len(), MAX_KNOWN_PEER_ADDRS);
+        assert!(!runtime.known_addrs.contains("[::]:26656"));
+        assert!(!runtime.known_addrs.contains("bad/path:26656"));
 
         let _ = fs::remove_dir_all(&dir);
     }

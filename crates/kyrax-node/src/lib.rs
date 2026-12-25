@@ -44,6 +44,8 @@ pub struct NodeConfig {
     pub network: String,
     pub chain_id: ChainId,
     pub p2p_bind: String,
+    #[serde(default)]
+    pub p2p_advertise_addr: Option<String>,
     pub rpc_bind: String,
     pub log_level: String,
     pub bootstrap_peers: Vec<String>,
@@ -56,6 +58,36 @@ pub struct NodeConfig {
     pub round_timeout_ms: u64,
     pub validator_mode: ValidatorRunMode,
     pub simulated_mode: bool,
+}
+
+/// Validates a `host:port` or `SocketAddr` peer address and rejects wildcard IPs (`0.0.0.0`, `::`).
+pub fn is_valid_peer_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/' || b == b'\\')
+    {
+        return false;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return !sock.ip().is_unspecified() && sock.port() > 0;
+    }
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host.len() > 253 || host == "0.0.0.0" || host == "::" || host == "[::]"
+    {
+        return false;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
 }
 
 /// Explicit validator operating mode preventing accidental ephemeral production usage.
@@ -74,6 +106,7 @@ impl NodeConfig {
             chain_id: ChainId::new(DEFAULT_CHAIN_ID)
                 .map_err(|e| NodeError::InvalidConfig(e.to_string()))?,
             p2p_bind: DEFAULT_P2P_BIND.to_string(),
+            p2p_advertise_addr: None,
             rpc_bind: DEFAULT_RPC_BIND.to_string(),
             log_level: DEFAULT_LOG_LEVEL.to_string(),
             bootstrap_peers: Vec::new(),
@@ -160,9 +193,9 @@ impl NodeConfig {
                 .map(ToOwned::to_owned)
                 .collect();
             for peer in &parsed {
-                if !peer.contains(':') || peer.starts_with(':') || peer.ends_with(':') {
+                if !is_valid_peer_addr(peer) {
                     return Err(NodeError::InvalidConfig(format!(
-                        "invalid KYRAX_BOOTSTRAP_PEERS entry='{peer}'; expected host:port"
+                        "invalid KYRAX_BOOTSTRAP_PEERS entry='{peer}'; expected dialable host:port"
                     )));
                 }
             }
@@ -447,5 +480,18 @@ mod tests {
         let mut dup = sample_genesis(4);
         dup.validators[1].id = dup.validators[0].id.clone();
         assert!(dup.validate().is_err());
+    }
+
+    #[test]
+    fn peer_addr_validation_rejects_wildcard_and_malformed_entries() {
+        assert!(is_valid_peer_addr("127.0.0.1:26656"));
+        assert!(is_valid_peer_addr("kyrax-node-1:26656"));
+        assert!(is_valid_peer_addr("[::1]:26656"));
+
+        assert!(!is_valid_peer_addr("0.0.0.0:26656"));
+        assert!(!is_valid_peer_addr("[::]:26656"));
+        assert!(!is_valid_peer_addr("127.0.0.1:0"));
+        assert!(!is_valid_peer_addr("bad/path:26656"));
+        assert!(!is_valid_peer_addr(""));
     }
 }

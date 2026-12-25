@@ -72,6 +72,18 @@ fn main() {
         }
         config.metrics_bind = Some(trimmed.to_string());
     }
+    if let Ok(adv_addr) = std::env::var("KYRAX_P2P_ADVERTISE_ADDR") {
+        let trimmed = adv_addr.trim();
+        if !trimmed.is_empty() {
+            if !kyrax_node::is_valid_peer_addr(trimmed) {
+                eprintln!(
+                    "Invalid KYRAX_P2P_ADVERTISE_ADDR='{adv_addr}'; expected dialable host:port"
+                );
+                std::process::exit(1);
+            }
+            config.p2p_advertise_addr = Some(trimmed.to_string());
+        }
+    }
     if let Ok(genesis_file) = std::env::var("KYRAX_GENESIS_FILE") {
         if !genesis_file.trim().is_empty() {
             config.genesis_file = Some(PathBuf::from(genesis_file));

@@ -7,7 +7,7 @@ use kyrax_node::daemon::{NodeIdentitySummary, NodeRpcStatus, RpcBlockSummary};
 use kyrax_node::{GenesisConfig, GenesisValidator};
 use kyrax_types::{ChainId, Hash256};
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -123,9 +123,37 @@ fn read_proc_rss_kib(pid: u32) -> Option<u64> {
     None
 }
 
-fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
+fn dump_diagnostics(root_dir: &Path, specs: &[NodeSpec]) {
+    for s in specs {
+        let status = http_get_json::<NodeRpcStatus>(&s.rpc_bind, "/status")
+            .map(|st| {
+                format!(
+                    "peers={} height={} round={} finalized={} halted={:?} reason={:?}",
+                    st.connected_peers,
+                    st.current_height,
+                    st.current_round,
+                    st.finalized_height,
+                    st.halted,
+                    st.halted_reason
+                )
+            })
+            .unwrap_or_else(|e| format!("rpc_err={e}"));
+        let log_path = root_dir.join(format!("{}.stderr.log", s.node_id));
+        let stderr_tail = fs::read_to_string(&log_path)
+            .map(|raw| {
+                let lines: Vec<&str> = raw.lines().collect();
+                let start = lines.len().saturating_sub(15);
+                lines[start..].join(" | ")
+            })
+            .unwrap_or_default();
+        eprintln!("[DIAG {}] {status}; stderr={stderr_tail}", s.node_id);
+    }
+}
+
+fn wait_until<F, D>(timeout: Duration, desc: &str, mut cond: F, on_timeout: D)
 where
     F: FnMut() -> bool,
+    D: FnOnce(),
 {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -134,6 +162,7 @@ where
         }
         std::thread::sleep(Duration::from_millis(75));
     }
+    on_timeout();
     panic!("Timed out after {timeout:?} waiting for: {desc}");
 }
 
@@ -178,7 +207,9 @@ fn run_init_keys(
         .expect("parse NodeIdentitySummary JSON")
 }
 
-fn spawn_node_process(bin: &str, spec: &NodeSpec, genesis_path: &Path) -> Child {
+fn spawn_node_process(bin: &str, spec: &NodeSpec, genesis_path: &Path, log_dir: &Path) -> Child {
+    let stderr_path = log_dir.join(format!("{}.stderr.log", spec.node_id));
+    let stderr_file = File::create(&stderr_path).expect("create stderr log file");
     Command::new(bin)
         .env("KYRAX_NODE_ID", &spec.node_id)
         .env("KYRAX_NETWORK", "local-devnet")
@@ -197,7 +228,7 @@ fn spawn_node_process(bin: &str, spec: &NodeSpec, genesis_path: &Path) -> Child 
         .env("KYRAX_MAX_HEIGHT", "6")
         .env("KYRAX_LOG_LEVEL", "warn")
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", spec.node_id))
 }
@@ -310,7 +341,7 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
     // 3. Spawn 4 real OS processes
     let cluster_start = Instant::now();
     for spec in &specs {
-        let child = spawn_node_process(bin, spec, &genesis_path);
+        let child = spawn_node_process(bin, spec, &genesis_path, &guard.root_dir);
         guard.children.push(Some(child));
     }
 
@@ -332,6 +363,7 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs),
     );
     let boot_to_h2_ms = cluster_start.elapsed().as_millis();
 
@@ -574,6 +606,7 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
                     .unwrap_or(false)
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs[..3]),
     );
 
     let h3_blk =
@@ -586,7 +619,7 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
 
     // 8. Restart val-4 OS process using identical persisted data_dir / key_file / watermark
     let rejoin_start = Instant::now();
-    let restarted_val4 = spawn_node_process(bin, &specs[3], &genesis_path);
+    let restarted_val4 = spawn_node_process(bin, &specs[3], &genesis_path, &guard.root_dir);
     guard.children[3] = Some(restarted_val4);
 
     wait_until(
@@ -597,6 +630,7 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
                 .map(|st| st.connected_peers == 3 && st.finalized_height >= 3)
                 .unwrap_or(false)
         },
+        || dump_diagnostics(&guard.root_dir, &specs),
     );
     let reconnect_sync_ms = rejoin_start.elapsed().as_millis();
     println!(
@@ -615,6 +649,7 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
                 status_ready && http_get_json::<RpcBlockSummary>(&s.rpc_bind, "/block/4").is_ok()
             })
         },
+        || dump_diagnostics(&guard.root_dir, &specs),
     );
 
     let val4_st = http_get_json::<NodeRpcStatus>(&specs[3].rpc_bind, "/status").unwrap();

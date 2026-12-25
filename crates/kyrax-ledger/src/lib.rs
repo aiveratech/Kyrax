@@ -98,14 +98,20 @@ pub fn generate_merkle_proof(leaves: &[Hash256], leaf_index: usize) -> Option<Me
 /// Verifies a Merkle inclusion proof against an expected root hash.
 pub fn verify_merkle_proof(proof: &MerkleProof, expected_root: &Hash256) -> bool {
     let mut current = hash_leaf(&proof.leaf_hash);
+    let mut idx = proof.leaf_index;
     for step in &proof.steps {
+        let expected_left_sibling = idx % 2 == 1;
+        if step.is_left_sibling != expected_left_sibling {
+            return false;
+        }
         current = if step.is_left_sibling {
             hash_node(&step.sibling_hash, &current)
         } else {
             hash_node(&current, &step.sibling_hash)
         };
+        idx /= 2;
     }
-    &current == expected_root
+    idx == 0 && &current == expected_root
 }
 
 /// Validates structural continuity between a parent block header hash/height and a candidate block.
@@ -182,6 +188,17 @@ mod tests {
         let mut tampered = generate_merkle_proof(&leaves, 2).unwrap();
         tampered.leaf_hash = Hash256::from_bytes([0xff; 32]);
         assert!(!verify_merkle_proof(&tampered, &root));
+
+        let mut wrong_index = generate_merkle_proof(&leaves, 2).unwrap();
+        wrong_index.leaf_index = 4;
+        assert!(!verify_merkle_proof(&wrong_index, &root));
+
+        let mut single_leaf_bad_idx = generate_merkle_proof(&leaves[..1], 0).unwrap();
+        single_leaf_bad_idx.leaf_index = 1;
+        assert!(!verify_merkle_proof(
+            &single_leaf_bad_idx,
+            &compute_merkle_root(&leaves[..1])
+        ));
     }
 
     #[test]

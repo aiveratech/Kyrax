@@ -62,7 +62,11 @@ impl DeterministicState {
             return Err(ExecutionError::ChainIdMismatch);
         }
 
-        let sender_entry = self.accounts.entry(tx.payload.sender).or_default();
+        let sender_entry = self
+            .accounts
+            .get(&tx.payload.sender)
+            .copied()
+            .unwrap_or_default();
         if tx.payload.nonce != sender_entry.nonce {
             return Err(ExecutionError::InvalidNonce {
                 expected: sender_entry.nonce,
@@ -326,5 +330,41 @@ mod tests {
         assert!(summary.receipts[0].success);
         assert!(!summary.receipts[1].success);
         assert_eq!(state.accounts.get(&alice_addr).unwrap().balance, 58);
+    }
+
+    #[test]
+    fn rejected_tx_from_unknown_sender_does_not_mutate_state_or_root() {
+        let stranger = KeyPair::generate();
+        let recipient = KeyPair::generate().public_key().derive_address();
+        let stranger_addr = stranger.public_key().derive_address();
+
+        let mut state =
+            DeterministicState::with_chain_id(ChainId::new("kyrax-local-devnet-0").unwrap());
+        let initial_root = state.state_root();
+
+        let bad_nonce = make_signed_tx(&stranger, recipient, 10, 1, 1);
+        assert_eq!(
+            state.apply_transaction(&bad_nonce).unwrap_err(),
+            ExecutionError::InvalidNonce {
+                expected: 0,
+                actual: 1
+            }
+        );
+
+        let no_funds = make_signed_tx(&stranger, recipient, 10, 1, 0);
+        assert_eq!(
+            state.apply_transaction(&no_funds).unwrap_err(),
+            ExecutionError::InsufficientBalance
+        );
+
+        let overflow_fee = make_signed_tx(&stranger, recipient, u128::MAX, 1, 0);
+        assert_eq!(
+            state.apply_transaction(&overflow_fee).unwrap_err(),
+            ExecutionError::ArithmeticOverflow
+        );
+
+        assert!(!state.accounts.contains_key(&stranger_addr));
+        assert!(state.accounts.is_empty());
+        assert_eq!(state.state_root(), initial_root);
     }
 }
