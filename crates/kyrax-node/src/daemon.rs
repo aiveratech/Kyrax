@@ -344,6 +344,8 @@ fn save_finalized_block(
 fn load_finalized_blocks(
     store: &AtomicFileStorage,
     max_height: BlockHeight,
+    chain_id: &ChainId,
+    model: Option<&QuorumModel>,
 ) -> Result<BTreeMap<BlockHeight, FinalizedBlockRecord>, NodeError> {
     let mut map = BTreeMap::new();
     for h in 1..=max_height {
@@ -353,6 +355,23 @@ fn load_finalized_blocks(
         {
             let record: FinalizedBlockRecord =
                 bincode::deserialize(&bytes).map_err(|e| NodeError::StorageError(e.to_string()))?;
+            if record.height != h
+                || record.commit_qc.chain_id != *chain_id
+                || record.commit_qc.height != h
+                || record.commit_qc.phase != VotePhase::Commit
+                || record.commit_qc.block_hash != record.block_hash
+            {
+                return Err(NodeError::StorageError(format!(
+                    "inconsistent finalized block record at height {h}"
+                )));
+            }
+            if let Some(model) = model {
+                record.commit_qc.verify(chain_id, model).map_err(|e| {
+                    NodeError::StorageError(format!(
+                        "invalid finalized block QC at height {h}: {e}"
+                    ))
+                })?;
+            }
             map.insert(h, record);
         }
     }
@@ -1349,7 +1368,8 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         .get_latest_height()
         .map_err(|e| NodeError::StorageError(e.to_string()))?
         .unwrap_or(0);
-    let finalized_blocks = load_finalized_blocks(&store, finalized_height)?;
+    let finalized_blocks =
+        load_finalized_blocks(&store, finalized_height, &cfg.chain_id, model.as_ref())?;
 
     let restored_hstate = ValidatorNode::load_height_state(&store)
         .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?;
@@ -1371,6 +1391,13 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                     cfg.chain_id.as_str(),
                     next_height
                 )));
+            }
+            if let Some(model) = &model {
+                hs.validate_persisted(model).map_err(|e| {
+                    NodeError::ValidatorInitError(format!(
+                        "persisted consensus height state failed safety validation: {e}"
+                    ))
+                })?;
             }
             hs
         }

@@ -531,6 +531,56 @@ impl HeightConsensusState {
         }
     }
 
+    /// Validates a persisted snapshot against a quorum model and state-machine invariants.
+    /// Structurally decodable bincode is not sufficient evidence of a safe snapshot.
+    pub fn validate_persisted(&self, model: &QuorumModel) -> Result<(), ConsensusError> {
+        if self.round_state.chain_id != self.chain_id
+            || self.round_state.height != self.height
+            || self.round_state.round != self.current_round
+            || self.height == 0
+        {
+            return Err(ConsensusError::SafetyInvariantViolation);
+        }
+        if self.finalized_hash.is_some() {
+            return Err(ConsensusError::AlreadyFinalized);
+        }
+
+        match (self.locked_hash, self.locked_round, self.locked_qc.as_ref()) {
+            (None, None, None) => {}
+            (Some(hash), Some(round), Some(qc)) => {
+                if round > self.current_round
+                    || qc.height != self.height
+                    || qc.round != round
+                    || qc.phase != VotePhase::Prepare
+                    || qc.block_hash != hash
+                {
+                    return Err(ConsensusError::InvalidQuorumCertificate);
+                }
+                qc.verify(&self.chain_id, model)?;
+            }
+            _ => return Err(ConsensusError::SafetyInvariantViolation),
+        }
+
+        if self.round_state.locked_hash.is_some()
+            && self.locked_hash != self.round_state.locked_hash
+        {
+            return Err(ConsensusError::LockedBlockViolation);
+        }
+        if let Some(precommitted) = self.round_state.precommitted_hash {
+            if self.locked_hash != Some(precommitted) {
+                return Err(ConsensusError::LockedBlockViolation);
+            }
+        }
+        if let Some(finalized) = self.round_state.finalized_hash {
+            if self.round_state.precommitted_hash != Some(finalized)
+                || self.locked_hash != Some(finalized)
+            {
+                return Err(ConsensusError::SafetyInvariantViolation);
+            }
+        }
+        Ok(())
+    }
+
     /// Records a signed vote while preserving cross-round lock safety.
     pub fn record_vote(
         &mut self,
@@ -1097,6 +1147,15 @@ mod tests {
         assert_eq!(restored.locked_hash, Some(block_a));
         assert_eq!(restored.locked_round, Some(0));
         assert!(restored.locked_qc.is_some());
+        assert!(restored.validate_persisted(&model).is_ok());
+
+        let mut conflicting_lock = restored.clone();
+        conflicting_lock.locked_hash = Some(Hash256::from_bytes([0x66; 32]));
+        assert!(conflicting_lock.validate_persisted(&model).is_err());
+
+        let mut orphaned_lock = restored.clone();
+        orphaned_lock.locked_qc = None;
+        assert!(orphaned_lock.validate_persisted(&model).is_err());
     }
 
     #[test]
