@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Search, ArrowLeft, Download } from 'lucide-react';
+import { Search, ArrowLeft, Download, FlaskConical } from 'lucide-react';
 import type {
   ApiEnvelope,
+  DataSourceMode,
+  NetworkOverview,
   SimulatedAccount,
   SimulatedBlock,
   SimulatedTransaction,
@@ -9,6 +11,7 @@ import type {
 } from '../types/kyrax';
 
 interface ExplorerViewProps {
+  dataSource: DataSourceMode;
   blocks: SimulatedBlock[];
   transactions: SimulatedTransaction[];
   validators: SimulatedValidator[];
@@ -17,6 +20,7 @@ interface ExplorerViewProps {
 }
 
 export function ExplorerView({
+  dataSource,
   blocks,
   transactions,
   validators,
@@ -33,16 +37,69 @@ export function ExplorerView({
   const [loadingAccount, setLoadingAccount] = useState(false);
   const [unifiedSearchMsg, setUnifiedSearchMsg] = useState<string | null>(null);
 
+  const [isSimulationView, setIsSimulationView] = useState(false);
+  const [simData, setSimData] = useState<{
+    network: NetworkOverview;
+    blocks: SimulatedBlock[];
+    transactions: SimulatedTransaction[];
+    validators: SimulatedValidator[];
+  } | null>(null);
+  const [loadingSim, setLoadingSim] = useState(false);
+  const [simError, setSimError] = useState<string | null>(null);
+
   useEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
 
   useEffect(() => {
     if (initialSelectedBlock) {
+      setIsSimulationView(false);
       setSelectedBlock(initialSelectedBlock);
       setSubTab('blocks');
     }
   }, [initialSelectedBlock]);
+
+  const activeBlocks = isSimulationView && simData ? simData.blocks : blocks;
+  const activeTransactions = isSimulationView && simData ? simData.transactions : transactions;
+  const activeValidators = isSimulationView && simData ? simData.validators : validators;
+  const effectiveDataSource: DataSourceMode = isSimulationView ? 'SIMULATED' : dataSource;
+
+  async function loadSimulationDataset() {
+    setLoadingSim(true);
+    setSimError(null);
+    try {
+      const res = await fetch('/api/v1/simulation/dataset');
+      if (!res.ok) throw new Error('Simülasyon veri kümesi yüklenemedi.');
+      const json = (await res.json()) as ApiEnvelope<{
+        network: NetworkOverview;
+        blocks: SimulatedBlock[];
+        transactions: SimulatedTransaction[];
+        validators: SimulatedValidator[];
+      }>;
+      setSimData(json.data);
+      setIsSimulationView(true);
+      setSelectedBlock(null);
+      setSelectedTx(null);
+      setSelectedValidator(null);
+      setAccountLookup(null);
+      setAccountError(null);
+      setUnifiedSearchMsg(null);
+    } catch (err) {
+      setSimError(err instanceof Error ? err.message : 'Simülasyon verisi alınamadı.');
+    } finally {
+      setLoadingSim(false);
+    }
+  }
+
+  function exitSimulationView() {
+    setIsSimulationView(false);
+    setSelectedBlock(null);
+    setSelectedTx(null);
+    setSelectedValidator(null);
+    setAccountLookup(null);
+    setAccountError(null);
+    setUnifiedSearchMsg(null);
+  }
 
   async function inspectAddress(address: string) {
     const trimmed = address.trim();
@@ -54,11 +111,19 @@ export function ExplorerView({
     setLoadingAccount(true);
     setAccountError(null);
     try {
-      const res = await fetch(`/api/v1/accounts/${encodeURIComponent(trimmed)}`);
+      const endpoint = isSimulationView
+        ? `/api/v1/simulation/accounts/${encodeURIComponent(trimmed)}`
+        : `/api/v1/accounts/${encodeURIComponent(trimmed)}`;
+      const res = await fetch(endpoint);
       if (!res.ok) {
         const body = await res.json().catch(() => null);
         setAccountLookup(null);
-        setAccountError(body?.message ?? 'Adres simülasyon kayıtlarında bulunamadı.');
+        setAccountError(
+          body?.message ??
+            (isSimulationView
+              ? 'Adres simülasyon kayıtlarında bulunamadı.'
+              : 'Adres sorgulanamadı (canlı RPC bağlı değil veya kayıt bulunamadı).')
+        );
       } else {
         const json = (await res.json()) as ApiEnvelope<SimulatedAccount>;
         setAccountLookup(json.data);
@@ -77,7 +142,10 @@ export function ExplorerView({
       return;
     }
     try {
-      const res = await fetch(`/api/v1/search?q=${encodeURIComponent(trimmed)}`);
+      const endpoint = isSimulationView
+        ? `/api/v1/simulation/search?q=${encodeURIComponent(trimmed)}`
+        : `/api/v1/search?q=${encodeURIComponent(trimmed)}`;
+      const res = await fetch(endpoint);
       if (!res.ok) return;
       const json = (await res.json()) as ApiEnvelope<{
         blocks: SimulatedBlock[];
@@ -86,7 +154,7 @@ export function ExplorerView({
       }>;
       const { blocks: foundB, transactions: foundT, validators: foundV } = json.data;
       setUnifiedSearchMsg(
-        `API /api/v1/search sonuçları: ${foundB.length} blok · ${foundT.length} işlem · ${foundV.length} validator`
+        `API (${json.dataSource}) sonuçları: ${foundB.length} blok · ${foundT.length} işlem · ${foundV.length} validator`
       );
       if (foundB.length === 1 && foundT.length === 0 && foundV.length === 0) {
         setSubTab('blocks');
@@ -112,7 +180,7 @@ export function ExplorerView({
     const blob = new Blob(
       [
         JSON.stringify(
-          { dataSource: 'SIMULATED', isLiveBlockchain: false, view: subTab, data: payload },
+          { dataSource: effectiveDataSource, isLiveBlockchain: false, view: subTab, data: payload },
           null,
           2
         ),
@@ -122,7 +190,13 @@ export function ExplorerView({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `kyrax-simulated-${subTab}.json`;
+    const exportTag =
+      effectiveDataSource === 'LIVE_LOCAL_DEVNET'
+        ? 'live-devnet'
+        : effectiveDataSource === 'SIMULATED'
+        ? 'simulated'
+        : 'disconnected';
+    link.download = `kyrax-${exportTag}-${subTab}.json`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -130,21 +204,21 @@ export function ExplorerView({
   }
 
   const normalized = query.trim().toLowerCase();
-  const filteredBlocks = blocks.filter(
+  const filteredBlocks = activeBlocks.filter(
     (b) =>
       !normalized ||
       String(b.height).includes(normalized) ||
       b.hash.toLowerCase().includes(normalized) ||
       b.proposerLabel.toLowerCase().includes(normalized)
   );
-  const filteredTxs = transactions.filter(
+  const filteredTxs = activeTransactions.filter(
     (t) =>
       !normalized ||
       t.hash.toLowerCase().includes(normalized) ||
       t.sender.toLowerCase().includes(normalized) ||
       t.recipient.toLowerCase().includes(normalized)
   );
-  const filteredValidators = validators.filter(
+  const filteredValidators = activeValidators.filter(
     (v) =>
       !normalized ||
       v.label.toLowerCase().includes(normalized) ||
@@ -156,17 +230,51 @@ export function ExplorerView({
     <div className="space-y-6">
       <div className="flex flex-col gap-4 border-b border-[#1C3156] pb-5 md:flex-row md:items-end md:justify-between">
         <div>
-          <div className="text-xs font-medium text-[#67E8F9]">
-            SIMÜLASYON VERİSİ · Gerçek Ağ Bağlantısı Yok
+          <div
+            className={`text-xs font-medium ${
+              effectiveDataSource === 'LIVE_LOCAL_DEVNET'
+                ? 'text-emerald-400'
+                : effectiveDataSource === 'SIMULATED'
+                ? 'text-[#67E8F9]'
+                : 'text-amber-300'
+            }`}
+          >
+            {effectiveDataSource === 'LIVE_LOCAL_DEVNET'
+              ? 'LIVE_LOCAL_DEVNET · Yerel Rust Node RPC (RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE)'
+              : effectiveDataSource === 'SIMULATED'
+              ? 'SIMULATED · Ayrı Eğitim/Test Örneği (/api/v1/simulation/* — Gerçek Zincir Değil)'
+              : 'DISCONNECTED · Canlı Rust Node Bağlı Değil (Zincir Verisi Sunulmuyor)'}
           </div>
           <h1 className="mt-1 text-2xl font-bold text-white">KYRAX Block Explorer</h1>
           <p className="mt-1 text-sm text-[#94A3B8]">
-            Blok, işlem, doğrulayıcı ve hesap görünümleri doğrudan <span className="font-mono text-[#CBD5E1]">/api/v1/*</span> sözleşmesinden beslenir.
+            {isSimulationView
+              ? 'Şu anda yalnızca /api/v1/simulation/* kaynaklı örnek simülasyon verileri görüntülenmektedir.'
+              : 'Çekirdek görünümler yalnızca doğrulanmış yerel Rust node RPC verilerini (/api/v1/*) gösterir.'}
           </p>
         </div>
 
         {/* Interactive segmented filter tabs */}
-        <div className="flex items-center gap-1 rounded-lg border border-[#1C3156] bg-[#0A1428] p-1 overflow-x-auto">
+        <div className="flex flex-wrap items-center gap-2">
+          {!isSimulationView ? (
+            <button
+              type="button"
+              onClick={() => void loadSimulationDataset()}
+              disabled={loadingSim}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B4675] bg-[#0A1428] px-3 py-1.5 text-xs font-medium text-[#67E8F9] transition-colors hover:border-[#3B82FF] hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FlaskConical className="h-3.5 w-3.5" />
+              {loadingSim ? 'Yükleniyor…' : 'Simülasyon Örneğini Yükle (SIMULATED)'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={exitSimulationView}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/20 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Canlı/Bağlı Görünüme Dön ({dataSource})
+            </button>
+          )}
+          <div className="flex items-center gap-1 rounded-lg border border-[#1C3156] bg-[#0A1428] p-1 overflow-x-auto">
           {(
             [
               ['blocks', 'Bloklar'],
@@ -193,8 +301,15 @@ export function ExplorerView({
               {label}
             </button>
           ))}
+          </div>
         </div>
       </div>
+
+      {simError && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          {simError}
+        </div>
+      )}
 
       {/* Search bar */}
       <div className="flex flex-col gap-3 sm:flex-row">
@@ -271,18 +386,32 @@ export function ExplorerView({
           <dl className="grid grid-cols-1 gap-4 text-sm md:grid-cols-2">
             <DetailRow label="Blok Hash" value={selectedBlock.hash} mono />
             <DetailRow label="Önceki Blok Hash" value={selectedBlock.parentHash} mono />
-            <DetailRow label="Transactions Merkle Root" value={selectedBlock.transactionsRoot} mono />
-            <DetailRow label="Deterministic State Root" value={selectedBlock.stateRoot} mono />
+            <DetailRow
+              label="Transactions Merkle Root"
+              value={selectedBlock.transactionsRoot ?? '— (Devnet QC bloğunda sunulmaz)'}
+              mono
+            />
+            <DetailRow
+              label="Deterministic State Root"
+              value={selectedBlock.stateRoot ?? '— (Devnet QC bloğunda sunulmaz)'}
+              mono
+            />
             <DetailRow label="Önerici" value={`${selectedBlock.proposerLabel}`} />
-            <DetailRow label="Zaman Damgası (UTC)" value={selectedBlock.timestamp} mono />
+            <DetailRow
+              label="Zaman Damgası (UTC)"
+              value={selectedBlock.timestamp ?? '— (Canlı QC bloğunda zaman damgası yok)'}
+              mono
+            />
             <DetailRow label="Round / Boyut" value={`Round ${selectedBlock.round} · ${selectedBlock.sizeBytes} bytes`} mono />
             <DetailRow label="İşlem Sayısı" value={`${selectedBlock.txCount} işlem`} mono />
           </dl>
 
           <div className="border-t border-[#1C3156] pt-4">
-            <h3 className="mb-3 text-sm font-semibold text-white">Bu Bloktaki İşlemler (Simülasyon)</h3>
+            <h3 className="mb-3 text-sm font-semibold text-white">
+              Bu Bloktaki İşlemler ({effectiveDataSource})
+            </h3>
             <div className="divide-y divide-[#1C3156]/60 text-xs">
-              {transactions
+              {activeTransactions
                 .filter((t) => t.blockHeight === selectedBlock.height)
                 .map((t) => (
                   <div key={t.hash} className="flex flex-col gap-1 py-2.5 sm:flex-row sm:items-center sm:justify-between">
@@ -339,6 +468,15 @@ export function ExplorerView({
                     <td className="px-5 py-3 text-right text-xs text-[#94A3B8] whitespace-nowrap">{b.finalityStatus}</td>
                   </tr>
                 ))}
+                {filteredBlocks.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-6 py-8 text-center text-xs text-[#94A3B8]">
+                      {effectiveDataSource === 'DISCONNECTED'
+                        ? 'DISCONNECTED: Canlı Rust düğüm RPC bağlantısı yok; sahte blok gösterilmiyor.'
+                        : 'Gösterilecek blok bulunamadı.'}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -406,6 +544,17 @@ export function ExplorerView({
                     </td>
                   </tr>
                 ))}
+                {filteredTxs.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-8 text-center text-xs text-[#94A3B8]">
+                      {effectiveDataSource === 'LIVE_LOCAL_DEVNET'
+                        ? 'Canlı devnet QC bloklarında kullanıcı işlem endeksi henüz bulunmuyor.'
+                        : effectiveDataSource === 'DISCONNECTED'
+                        ? 'DISCONNECTED: Canlı Rust düğüm RPC bağlantısı yok; sahte işlem gösterilmiyor.'
+                        : 'Eşleşen simüle işlem bulunamadı.'}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -430,9 +579,29 @@ export function ExplorerView({
           <dl className="grid grid-cols-1 gap-4 text-sm md:grid-cols-2">
             <DetailRow label="Validator ID" value={selectedValidator.id} mono />
             <DetailRow label="Adres" value={selectedValidator.address} mono onClick={() => void inspectAddress(selectedValidator.address)} />
-            <DetailRow label="Oy Gücü / Pay (Sim)" value={`${selectedValidator.votingPower.toLocaleString('tr-TR')} (%${selectedValidator.sharePercent.toFixed(1)})`} mono />
-            <DetailRow label="Çalışma Oranı (Sim)" value={`%${selectedValidator.uptimePercent.toFixed(2)}`} mono />
-            <DetailRow label="Önerilen Blok (Sim)" value={`${selectedValidator.proposedBlocks}`} mono />
+            <DetailRow
+              label={`Oy Gücü / Pay (${effectiveDataSource})`}
+              value={`${selectedValidator.votingPower.toLocaleString('tr-TR')} (%${selectedValidator.sharePercent.toFixed(1)})`}
+              mono
+            />
+            <DetailRow
+              label="Çalışma Oranı"
+              value={
+                selectedValidator.uptimePercent !== null
+                  ? `%${selectedValidator.uptimePercent.toFixed(2)}`
+                  : '— (Canlı telemetri yok)'
+              }
+              mono
+            />
+            <DetailRow
+              label="Önerilen Blok"
+              value={
+                selectedValidator.proposedBlocks !== null
+                  ? `${selectedValidator.proposedBlocks}`
+                  : '—'
+              }
+              mono
+            />
             <DetailRow label="Bölge / Yazılım" value={`${selectedValidator.regionLabel} · ${selectedValidator.softwareVersion}`} />
           </dl>
         </div>
@@ -467,10 +636,21 @@ export function ExplorerView({
                     <td className="px-4 py-3 text-xs text-[#94A3B8] whitespace-nowrap">{v.regionLabel}</td>
                     <td className="px-4 py-3 text-right font-mono text-xs text-[#E2E8F0] tabular-nums">{v.votingPower.toLocaleString('tr-TR')}</td>
                     <td className="px-4 py-3 text-right font-mono text-xs text-[#67E8F9] tabular-nums">%{v.sharePercent.toFixed(1)}</td>
-                    <td className="px-4 py-3 text-right font-mono text-xs text-[#CBD5E1] tabular-nums">%{v.uptimePercent.toFixed(2)}</td>
+                    <td className="px-4 py-3 text-right font-mono text-xs text-[#CBD5E1] tabular-nums">
+                      {v.uptimePercent !== null ? `%${v.uptimePercent.toFixed(2)}` : '—'}
+                    </td>
                     <td className="px-5 py-3 text-right text-xs text-[#94A3B8] whitespace-nowrap">{v.status}</td>
                   </tr>
                 ))}
+                {filteredValidators.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-8 text-center text-xs text-[#94A3B8]">
+                      {effectiveDataSource === 'DISCONNECTED'
+                        ? 'DISCONNECTED: Canlı Rust düğüm RPC bağlantısı yok; sahte validator listesi gösterilmiyor.'
+                        : 'Eşleşen doğrulayıcı bulunamadı.'}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -480,29 +660,41 @@ export function ExplorerView({
       {/* Account Lookup */}
       {subTab === 'accounts' && (
         <div className="rounded-xl border border-[#1C3156] bg-[#0A1428] p-6 space-y-4">
-          {loadingAccount && <div className="text-sm text-[#94A3B8]">Simüle hesap sorgulanıyor…</div>}
+          {loadingAccount && <div className="text-sm text-[#94A3B8]">Hesap sorgulanıyor…</div>}
           {accountError && <div className="text-sm text-amber-400">{accountError}</div>}
           {!loadingAccount && !accountLookup && !accountError && (
             <div className="space-y-3">
-              <div className="text-sm text-[#CBD5E1]">Hızlı incelemek için simülasyon hesaplarından birini seçin:</div>
-              <div className="flex flex-wrap gap-2">
-                {validators.slice(0, 3).map((v) => (
-                  <button
-                    key={v.address}
-                    type="button"
-                    onClick={() => void inspectAddress(v.address)}
-                    className="rounded-lg border border-[#1C3156] bg-[#0D1B33] px-3 py-1.5 font-mono text-xs text-[#67E8F9] hover:border-[#3B82FF] cursor-pointer"
-                  >
-                    {v.label} ({v.address.slice(0, 12)}…)
-                  </button>
-                ))}
-              </div>
+              {activeValidators.length > 0 ? (
+                <>
+                  <div className="text-sm text-[#CBD5E1]">
+                    {isSimulationView
+                      ? 'Hızlı incelemek için simülasyon hesaplarından birini seçin:'
+                      : 'Canlı devnet doğrulayıcı adreslerinden birini sorgulayın:'}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {activeValidators.slice(0, 3).map((v) => (
+                      <button
+                        key={v.address}
+                        type="button"
+                        onClick={() => void inspectAddress(v.address)}
+                        className="rounded-lg border border-[#1C3156] bg-[#0D1B33] px-3 py-1.5 font-mono text-xs text-[#67E8F9] hover:border-[#3B82FF] cursor-pointer"
+                      >
+                        {v.label} ({v.address.slice(0, 12)}…)
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div className="text-sm text-[#94A3B8]">
+                  DISCONNECTED: Canlı düğüm RPC bağlantısı olmadığı için adres sorgusu yapılamaz. Örnek hesaplar için yukarıdan Simülasyon Örneğini yükleyin.
+                </div>
+              )}
             </div>
           )}
           {accountLookup && (
             <div className="space-y-5">
               <div className="border-b border-[#1C3156] pb-3">
-                <div className="text-xs text-[#67E8F9]">{accountLookup.roleLabel} · SIMÜLASYON</div>
+                <div className="text-xs text-[#67E8F9]">{accountLookup.roleLabel} · {effectiveDataSource}</div>
                 <div className="mt-1 break-all font-mono text-sm text-white">{accountLookup.address}</div>
               </div>
               <dl className="grid grid-cols-1 gap-4 sm:grid-cols-3">

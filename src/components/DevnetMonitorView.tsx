@@ -18,6 +18,7 @@ interface DevnetNode {
 export function DevnetMonitorView() {
   const [nodes, setNodes] = useState<DevnetNode[]>([]);
   const [dataSource, setDataSource] = useState<DataSourceMode>('DISCONNECTED');
+  const [simOverride, setSimOverride] = useState(false);
   const [tipHeight, setTipHeight] = useState(0);
   const [log, setLog] = useState<string[]>([
     'Yerel 4-node kümesi RPC uçlarından (/api/v1/devnet/nodes) sorgulanıyor...',
@@ -28,6 +29,7 @@ export function DevnetMonitorView() {
       const r = await fetch('/api/v1/devnet/nodes');
       const json = (await r.json()) as ApiEnvelope<DevnetNode[]>;
       setDataSource(json.dataSource);
+      setSimOverride(false);
       setNodes(json.data);
       const maxH = json.data.reduce((m, n) => Math.max(m, n.height), 0);
       setTipHeight(maxH);
@@ -63,6 +65,7 @@ export function DevnetMonitorView() {
       ]);
       return;
     }
+    setSimOverride(true);
     const nextHeight = tipHeight + 1;
     setTipHeight(nextHeight);
     setNodes((prev) => prev.map((n) => (n.online ? { ...n, height: nextHeight } : n)));
@@ -73,12 +76,13 @@ export function DevnetMonitorView() {
   }
 
   function toggleNode(id: string) {
+    setSimOverride(true);
     setNodes((prev) =>
       prev.map((n) => {
         if (n.id !== id) return n;
         const goingOnline = !n.online;
         setLog((l) => [
-          goingOnline ? `${id} yerel simülasyonda açıldı.` : `${id} yerel simülasyonda kapatıldı.`,
+          goingOnline ? `${id} yerel simülasyonda açıldı (SIMULATED).` : `${id} yerel simülasyonda kapatıldı (SIMULATED).`,
           ...l.slice(0, 6),
         ]);
         return { ...n, online: goingOnline };
@@ -91,9 +95,12 @@ export function DevnetMonitorView() {
       void refreshDevnet();
       return;
     }
+    setSimOverride(true);
     setNodes((prev) => prev.map((n) => (n.online ? { ...n, height: tipHeight } : n)));
     setLog((prev) => [`Yerel simülasyon düğümleri #${tipHeight} yüksekliğine hizalandı.`, ...prev.slice(0, 6)]);
   }
+
+  const effectiveMode: DataSourceMode = dataSource === 'LIVE_LOCAL_DEVNET' ? 'LIVE_LOCAL_DEVNET' : simOverride ? 'SIMULATED' : 'DISCONNECTED';
 
   return (
     <div className="space-y-6">
@@ -101,15 +108,27 @@ export function DevnetMonitorView() {
         <div>
           <div
             className={`text-xs font-medium ${
-              dataSource === 'LIVE_LOCAL_DEVNET' ? 'text-emerald-400' : 'text-amber-300'
+              effectiveMode === 'LIVE_LOCAL_DEVNET'
+                ? 'text-emerald-400'
+                : effectiveMode === 'SIMULATED'
+                ? 'text-[#67E8F9]'
+                : 'text-amber-300'
             }`}
           >
-            {dataSource === 'LIVE_LOCAL_DEVNET'
+            {effectiveMode === 'LIVE_LOCAL_DEVNET'
               ? 'LIVE_LOCAL_DEVNET · Gerçek Rust Node RPC Bağlı (RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE)'
+              : effectiveMode === 'SIMULATED'
+              ? 'SIMULATED (Yerel UI Sandbox) · Gerçek Rust Node Değil'
               : 'DISCONNECTED · Canlı Rust Node RPC Bağlı Değil (Yerel Devnet Başlatılmamış)'}
           </div>
           <h1 className="mt-1 text-2xl font-bold text-white">
-            Yerel Devnet İzleme ({dataSource === 'LIVE_LOCAL_DEVNET' ? 'Canlı 4 OS Süreci' : 'DISCONNECTED / SIMULATED'})
+            Yerel Devnet İzleme (
+            {effectiveMode === 'LIVE_LOCAL_DEVNET'
+              ? 'Canlı 4 OS Süreci'
+              : effectiveMode === 'SIMULATED'
+              ? 'SIMULATED Sandbox'
+              : 'DISCONNECTED'}
+            )
           </h1>
           <p className="mt-1 text-sm text-[#94A3B8]">
             BFT <span className="font-mono text-[#CBD5E1]">n=4, f_max=1, Q={quorum}</span> yerel devnet topolojisi. Canlı düğümler <span className="font-mono text-[#CBD5E1]">./scripts/start-local-devnet.sh start</span> ile başlatıldığında gerçek RPC verisi otomatik gösterilir.
@@ -233,7 +252,7 @@ export function DevnetMonitorView() {
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="rounded-xl border border-[#1C3156] bg-[#0A1428] p-5 lg:col-span-6 space-y-2">
           <div className="text-xs font-semibold text-white">
-            Devnet Olay Günlüğü ({dataSource === 'LIVE_LOCAL_DEVNET' ? 'Canlı RPC' : 'DISCONNECTED / Simülasyon'})
+            Devnet Olay Günlüğü ({effectiveMode})
           </div>
           <div className="space-y-1.5 font-mono text-xs text-[#CBD5E1]">
             {log.map((item, i) => (

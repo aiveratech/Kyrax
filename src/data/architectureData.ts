@@ -169,16 +169,18 @@ export const SCENARIO_LIST: Array<{ id: ConsensusScenarioId; label: string; grou
 ];
 
 export const API_ENDPOINTS = [
-  { method: 'GET' as const, path: '/api/v1/health', title: 'Servis ve Simülasyon Durumu', description: 'Portal API sağlık kontrolü ve Rust düğüm bağlantı bayrağı.' },
-  { method: 'GET' as const, path: '/api/v1/network', title: 'Ağ Özeti', description: 'Chain ID, blok yüksekliği, konsensüs olgunluk durumu ve aktif doğrulayıcı sayıları.' },
-  { method: 'GET' as const, path: '/api/v1/blocks', title: 'Blok Listesi', description: 'Son simüle blokların başlıkları, Merkle kökleri ve önerici bilgileri.' },
-  { method: 'GET' as const, path: '/api/v1/blocks/1240', title: 'Blok Ayrıntısı', description: 'Belirli bir yükseklikteki blok ve içerdiği işlemler.' },
-  { method: 'GET' as const, path: '/api/v1/transactions', title: 'İşlem Listesi', description: 'Son simüle işlemlerin durum, nonce ve gönderici/alıcı kayıtları.' },
-  { method: 'GET' as const, path: '/api/v1/validators', title: 'Validator Listesi', description: 'Doğrulayıcı kümesi oy gücü ve çalışma oranı verileri.' },
-  { method: 'GET' as const, path: '/api/v1/validators/kyx-val-01', title: 'Validator Ayrıntısı', description: 'Tekil doğrulayıcı ve önerdiği son bloklar.' },
-  { method: 'GET' as const, path: '/api/v1/devnet/nodes', title: 'Local Devnet Düğüm Topolojisi', description: '4 doğrulayıcılı yerel devnet şablonu port, eş ve yükseklik durumu.' },
-  { method: 'GET' as const, path: '/api/v1/search?q=1240', title: 'Birleşik Explorer Araması', description: 'Blok, işlem ve doğrulayıcı genelinde tek çağrıda arama.' },
-  { method: 'GET' as const, path: '/api/v1/metrics', title: 'Gözlemlenebilirlik Metrikleri', description: 'İzleme ve gelecekteki Prometheus ihracatçısı için temel JSON metrikleri.' },
+  { method: 'GET' as const, path: '/api/v1/health', title: 'Servis ve RPC Durumu', description: 'Portal API sağlık kontrolü ve canlı Rust düğüm bağlantı durumu (LIVE_LOCAL_DEVNET / DISCONNECTED).' },
+  { method: 'GET' as const, path: '/api/v1/network', title: 'Ağ Özeti', description: 'Chain ID, blok yüksekliği, genesis/RPC hedef blok süresi ve aktif doğrulayıcı sayıları.' },
+  { method: 'GET' as const, path: '/api/v1/blocks', title: 'Canlı Blok Listesi', description: 'Bağlı yerel Rust düğümlerinden okunan kesinleşmiş bloklar (RPC yoksa boş + DISCONNECTED).' },
+  { method: 'GET' as const, path: '/api/v1/blocks/1', title: 'Canlı Blok Ayrıntısı', description: 'Belirli yükseklikteki blok (RPC yoksa 503 RPC_DISCONNECTED döner).' },
+  { method: 'GET' as const, path: '/api/v1/transactions', title: 'Canlı İşlem Listesi', description: 'Canlı devnet işlem listesi (RPC yoksa boş + DISCONNECTED).' },
+  { method: 'GET' as const, path: '/api/v1/validators', title: 'Canlı Validator Listesi', description: 'Bağlı düğümden alınan doğrulayıcı kümesi ve oy gücü (RPC yoksa boş).' },
+  { method: 'GET' as const, path: '/api/v1/validators/kyrax-node-1', title: 'Canlı Validator Ayrıntısı', description: 'Tekil canlı doğrulayıcı ve önerdiği bloklar (RPC yoksa 503 RPC_DISCONNECTED).' },
+  { method: 'GET' as const, path: '/api/v1/devnet/nodes', title: 'Local Devnet Düğüm Topolojisi', description: '4 doğrulayıcılı yerel devnet düğümlerinin canlı RPC veya Disconnected durumu.' },
+  { method: 'GET' as const, path: '/api/v1/search?q=1', title: 'Birleşik Explorer Araması', description: 'Canlı blok ve doğrulayıcı araması (RPC yoksa boş + DISCONNECTED).' },
+  { method: 'GET' as const, path: '/api/v1/metrics', title: 'Gözlemlenebilirlik Metrikleri', description: 'Canlı RPC veya Disconnected durumunu yansıtan JSON metrikleri.' },
+  { method: 'GET' as const, path: '/api/v1/simulation/dataset', title: 'Simülasyon Veri Kümesi (SIMULATED)', description: 'Ayrı eğitim/test sandbox veri kümesi; dataSource: SIMULATED döndürür.' },
+  { method: 'GET' as const, path: '/api/v1/simulation/search?q=1240', title: 'Simülasyon Araması (SIMULATED)', description: 'Statik simülasyon blok, işlem ve doğrulayıcılarında arama.' },
 ];
 
 export const CONSENSUS_DESIGN_QUESTIONS = [

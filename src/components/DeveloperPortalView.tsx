@@ -35,7 +35,7 @@ export function DeveloperPortalView() {
         <div className="text-xs font-medium text-[#67E8F9]">Rust Workspace · OpenAPI v1 · Docker &amp; CI</div>
         <h1 className="mt-1 text-2xl font-bold text-white">Geliştirici Portalı ve API Referansı</h1>
         <p className="mt-1 max-w-3xl text-sm text-[#94A3B8]">
-          10 bağımsız Rust crate modülünün sorumluluklarını, bağımlılıklarını ve birim testlerini inceleyin; canlı simülasyon API uç noktalarını doğrudan test edin.
+          10 bağımsız Rust crate modülünün sorumluluklarını, bağımlılıklarını ve birim testlerini inceleyin; canlı RPC veya ayrılmış simülasyon API uç noktalarını doğrudan test edin.
         </p>
       </div>
 
@@ -124,7 +124,7 @@ export function DeveloperPortalView() {
         <div className="border-b border-[#1C3156] px-6 py-4">
           <h2 className="text-lg font-semibold text-white">Etkileşimli API Referansı (/api/v1/*)</h2>
           <p className="text-xs text-[#94A3B8]">
-            Aşağıdaki uç noktalar gerçek Express simülasyon sunucusuna HTTP isteği gönderir. Tüm yanıtlar <span className="font-mono text-[#67E8F9]">dataSource: &quot;SIMULATED&quot;</span> taşır.
+            Aşağıdaki uç noktalar gerçek Express sunucusuna HTTP isteği gönderir. Canlı Rust node yoksa çekirdek uçlar <span className="font-mono text-amber-300">dataSource: &quot;DISCONNECTED&quot;</span> döndürür; örnek simülasyon verileri yalnızca <span className="font-mono text-[#67E8F9]">/api/v1/simulation/*</span> altındadır.
           </p>
         </div>
 

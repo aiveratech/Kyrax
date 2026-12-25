@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, develop]
 
+permissions:
+  contents: read
+
 jobs:
   rust-workspace:
     name: Rust Format, Clippy, Test & Build
@@ -22,26 +25,96 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Prepare CI log directory
+        run: mkdir -p ci-logs
+
+      - name: Check formatting (rustfmt)
+        id: rustfmt
+        run: |
+          set -o pipefail
+          cargo fmt --all -- --check 2>&1 | tee ci-logs/rustfmt.log
 
       - name: Run Clippy lints
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      - name: Run workspace unit and integration tests
-        run: cargo test --workspace --all-features
-
-      - name: Run real 4-process P2P and consensus scenario tests
+        id: clippy
+        if: ${{ !cancelled() }}
         run: |
-          cargo test -p kyrax-node --test four_process_p2p -- --nocapture
-          cargo test -p kyrax-node --test consensus_scenarios -- --nocapture
-          cargo test -p kyrax-node --test real_multinode_devnet -- --nocapture
+          set -o pipefail
+          cargo clippy --workspace --all-targets --all-features -- -D warnings 2>&1 | tee ci-logs/clippy.log
+
+      - name: Compile workspace test binaries
+        id: compile_tests
+        if: ${{ !cancelled() && steps.clippy.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test --workspace --all-features --no-run 2>&1 | tee ci-logs/compile-tests.log
+
+      - name: Run workspace unit, binary, and doc tests
+        id: unit_tests
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test --workspace --all-features --lib --bins --doc 2>&1 | tee ci-logs/unit-tests.log
+
+      - name: Run end_to_end integration test
+        id: end_to_end
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test -p kyrax-node --all-features --test end_to_end -- --nocapture 2>&1 | tee ci-logs/end-to-end.log
+
+      - name: Run four_node_devnet integration test
+        id: four_node_devnet
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test -p kyrax-node --all-features --test four_node_devnet -- --nocapture 2>&1 | tee ci-logs/four-node-devnet.log
+
+      - name: Run restart_safety integration test
+        id: restart_safety
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test -p kyrax-node --all-features --test restart_safety -- --nocapture 2>&1 | tee ci-logs/restart-safety.log
+
+      - name: Run four_process_p2p integration test
+        id: four_process_p2p
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test -p kyrax-node --all-features --test four_process_p2p -- --nocapture 2>&1 | tee ci-logs/four-process-p2p.log
+
+      - name: Run consensus_scenarios integration test
+        id: consensus_scenarios
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test -p kyrax-node --all-features --test consensus_scenarios -- --nocapture 2>&1 | tee ci-logs/consensus-scenarios.log
+
+      - name: Run real_multinode_devnet integration test
+        id: real_multinode_devnet
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test -p kyrax-node --all-features --test real_multinode_devnet -- --nocapture 2>&1 | tee ci-logs/real-multinode-devnet.log
 
       - name: Build release binaries
-        run: cargo build --workspace --release
+        id: release_build
+        if: ${{ !cancelled() && steps.compile_tests.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo build --workspace --release 2>&1 | tee ci-logs/release-build.log
+
+      - name: Upload Rust CI failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-workspace-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   web-portal:
-    name: Web Portal TypeCheck, Config & Build
+    name: Web Portal TypeCheck, Build & API Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -54,141 +127,380 @@ jobs:
           cache: "npm"
           cache-dependency-path: package-lock.json
 
-      - name: Validate devnet genesis JSON and shell scripts
+      - name: Prepare CI log directory
+        run: mkdir -p ci-logs
+
+      - name: Validate workflow YAML, Compose YAML, genesis JSON, and shell scripts
         run: |
-          node -e "JSON.parse(require('fs').readFileSync('devnet/genesis.example.json', 'utf8'))"
-          bash -n scripts/verify-workspace.sh
-          bash -n scripts/start-devnet.sh
-          bash -n scripts/start-local-devnet.sh
-          bash -n docker/devnet-entrypoint.sh
+          set -o pipefail
+          {
+            ruby -ryaml -e 'YAML.safe_load_file(".github/workflows/ci.yml", permitted_classes: [], aliases: false)'
+            ruby -ryaml -e 'YAML.safe_load_file("docker-compose.yaml", permitted_classes: [], aliases: false)'
+            node -e "JSON.parse(require('fs').readFileSync('devnet/genesis.example.json', 'utf8'))"
+            bash -n scripts/verify-workspace.sh
+            bash -n scripts/start-devnet.sh
+            bash -n scripts/start-local-devnet.sh
+            bash -n docker/devnet-entrypoint.sh
+          } 2>&1 | tee ci-logs/static-validation.log
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          set -o pipefail
+          npm ci 2>&1 | tee ci-logs/npm-ci.log
 
       - name: TypeScript type check
-        run: npm run lint
+        run: |
+          set -o pipefail
+          npm run lint 2>&1 | tee ci-logs/tsc-lint.log
 
       - name: Production Vite build
-        run: npm run build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee ci-logs/vite-build.log
+
+      - name: Express API & security integration tests
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee ci-logs/api-tests.log
+
+      - name: Upload Web Portal CI failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-portal-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   docker-devnet:
-    name: Docker 4-Validator Devnet Smoke Test
+    name: Docker 4-Validator Devnet & Portal RPC Smoke Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Docker and Compose availability (fail honestly if absent)
+      - name: Prepare CI log directory
+        run: mkdir -p ci-logs
+
+      - name: Verify Docker, Compose, curl, and jq availability (fail honestly if absent)
         run: |
-          docker --version
-          docker compose version
-          docker info >/dev/null
-          docker compose --profile devnet config -q
+          set -o pipefail
+          {
+            docker --version
+            docker compose version
+            docker info >/dev/null
+            curl --version | head -n 1
+            jq --version
+            docker compose --profile devnet config -q
+          } 2>&1 | tee ci-logs/docker-preflight.log
 
-      - name: Build and boot 4 validator containers
+      - name: Build and boot 4 validator containers and verify health
         run: |
-          docker compose --profile devnet up --build -d kyrax-node-1 kyrax-node-2 kyrax-node-3 kyrax-node-4
-          for i in $(seq 1 40); do
-            h1=$(curl -fsS http://127.0.0.1:26657/status | jq -r .finalized_height || echo 0)
-            h2=$(curl -fsS http://127.0.0.1:26667/status | jq -r .finalized_height || echo 0)
-            h3=$(curl -fsS http://127.0.0.1:26677/status | jq -r .finalized_height || echo 0)
-            h4=$(curl -fsS http://127.0.0.1:26687/status | jq -r .finalized_height || echo 0)
-            if [ "${h1}" -ge 2 ] && [ "${h2}" -ge 2 ] && [ "${h3}" -ge 2 ] && [ "${h4}" -ge 2 ]; then
-              echo "All 4 Docker validators finalized >= 2"
-
-              p1=$(curl -fsS http://127.0.0.1:26657/status | jq -r .connected_peers)
-              p2=$(curl -fsS http://127.0.0.1:26667/status | jq -r .connected_peers)
-              p3=$(curl -fsS http://127.0.0.1:26677/status | jq -r .connected_peers)
-              p4=$(curl -fsS http://127.0.0.1:26687/status | jq -r .connected_peers)
-              if [ "${p1}" -ne 3 ] || [ "${p2}" -ne 3 ] || [ "${p3}" -ne 3 ] || [ "${p4}" -ne 3 ]; then
-                echo "Expected every Docker validator to have 3 connected peers; got ${p1},${p2},${p3},${p4}"
-                docker compose --profile devnet logs --tail=100
-                exit 1
-              fi
-
-              b1=$(curl -fsS http://127.0.0.1:26657/api/v1/blocks/2 | jq -r .block_hash)
-              b2=$(curl -fsS http://127.0.0.1:26667/api/v1/blocks/2 | jq -r .block_hash)
-              b3=$(curl -fsS http://127.0.0.1:26677/api/v1/blocks/2 | jq -r .block_hash)
-              b4=$(curl -fsS http://127.0.0.1:26687/api/v1/blocks/2 | jq -r .block_hash)
-              if [ "${b1}" != "${b2}" ] || [ "${b1}" != "${b3}" ] || [ "${b1}" != "${b4}" ]; then
-                echo "Docker validators disagree on finalized block 2: ${b1},${b2},${b3},${b4}"
-                exit 1
-              fi
-
-              curl -fsS http://127.0.0.1:9101/metrics | grep -q 'kyrax_is_live_network 0'
-              echo "Docker devnet peer topology and finalized block hash agreement verified"
-
-              # Enforce a real 2+2 network-layer split using separate Docker bridge networks.
-              # Nodes 1/2 remain on the Compose network; nodes 3/4 are moved to an isolated bridge.
-              compose_net=$(docker inspect kyrax-node-1 --format '{{range $name, $cfg := .NetworkSettings.Networks}}{{$name}}{{end}}')
-              if [ -z "${compose_net}" ]; then
-                echo "Could not determine Compose bridge network"
-                exit 1
-              fi
-              docker network create kyrax-partition-side-b
-              docker network connect kyrax-partition-side-b kyrax-node-3
-              docker network connect kyrax-partition-side-b kyrax-node-4
-              docker network disconnect "${compose_net}" kyrax-node-3
-              docker network disconnect "${compose_net}" kyrax-node-4
-
-              # Allow in-flight messages/QCs to drain, then take a stable post-cut baseline.
-              sleep 6
-              p1=$(curl -fsS http://127.0.0.1:26657/status | jq -r .connected_peers)
-              p2=$(curl -fsS http://127.0.0.1:26667/status | jq -r .connected_peers)
-              p3=$(curl -fsS http://127.0.0.1:26677/status | jq -r .connected_peers)
-              p4=$(curl -fsS http://127.0.0.1:26687/status | jq -r .connected_peers)
-              if [ "${p1}" -ne 1 ] || [ "${p2}" -ne 1 ] || [ "${p3}" -ne 1 ] || [ "${p4}" -ne 1 ]; then
-                echo "Expected isolated 2+2 peer groups (one peer per node); got ${p1},${p2},${p3},${p4}"
-                docker compose --profile devnet logs --tail=100
-                exit 1
-              fi
-
-              h1_before=$(curl -fsS http://127.0.0.1:26657/status | jq -r .finalized_height)
-              h2_before=$(curl -fsS http://127.0.0.1:26667/status | jq -r .finalized_height)
-              h3_before=$(curl -fsS http://127.0.0.1:26677/status | jq -r .finalized_height)
-              h4_before=$(curl -fsS http://127.0.0.1:26687/status | jq -r .finalized_height)
-              sleep 6
-              h1_after=$(curl -fsS http://127.0.0.1:26657/status | jq -r .finalized_height)
-              h2_after=$(curl -fsS http://127.0.0.1:26667/status | jq -r .finalized_height)
-              h3_after=$(curl -fsS http://127.0.0.1:26677/status | jq -r .finalized_height)
-              h4_after=$(curl -fsS http://127.0.0.1:26687/status | jq -r .finalized_height)
-              if [ "${h1_before}" -ne "${h1_after}" ] || [ "${h2_before}" -ne "${h2_after}" ] || [ "${h3_before}" -ne "${h3_after}" ] || [ "${h4_before}" -ne "${h4_after}" ]; then
-                echo "A 2+2 partition advanced finality after the drain window: before=${h1_before},${h2_before},${h3_before},${h4_before}; after=${h1_after},${h2_after},${h3_after},${h4_after}"
-                docker compose --profile devnet logs --tail=100
-                exit 1
-              fi
-              echo "Docker network-layer 2+2 split: peer isolation and no post-drain finality verified"
-
-              # Heal the partition and require all four validators to reconnect and agree again.
-              docker network connect "${compose_net}" kyrax-node-3
-              docker network connect "${compose_net}" kyrax-node-4
-              docker network disconnect kyrax-partition-side-b kyrax-node-3
-              docker network disconnect kyrax-partition-side-b kyrax-node-4
-              for i in $(seq 1 40); do
-                p1=$(curl -fsS http://127.0.0.1:26657/status | jq -r .connected_peers || echo 0)
-                p2=$(curl -fsS http://127.0.0.1:26667/status | jq -r .connected_peers || echo 0)
-                p3=$(curl -fsS http://127.0.0.1:26677/status | jq -r .connected_peers || echo 0)
-                p4=$(curl -fsS http://127.0.0.1:26687/status | jq -r .connected_peers || echo 0)
-                if [ "${p1}" -eq 3 ] && [ "${p2}" -eq 3 ] && [ "${p3}" -eq 3 ] && [ "${p4}" -eq 3 ]; then
+          set -o pipefail
+          {
+            docker compose --profile devnet up --build -d kyrax-node-1 kyrax-node-2 kyrax-node-3 kyrax-node-4
+            for node in kyrax-node-1 kyrax-node-2 kyrax-node-3 kyrax-node-4; do
+              healthy=0
+              for i in $(seq 1 60); do
+                state=$(docker inspect --format '{{.State.Status}}' "${node}" 2>/dev/null || echo missing)
+                health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${node}" 2>/dev/null || echo missing)
+                if [ "${state}" = "running" ] && [ "${health}" = "healthy" ]; then
+                  echo "${node}: running and healthy"
+                  healthy=1
                   break
                 fi
                 sleep 1
               done
-              if [ "${p1}" -ne 3 ] || [ "${p2}" -ne 3 ] || [ "${p3}" -ne 3 ] || [ "${p4}" -ne 3 ]; then
-                echo "Validators did not restore full peer mesh after healing: ${p1},${p2},${p3},${p4}"
-                docker compose --profile devnet logs --tail=100
+              if [ "${healthy}" -ne 1 ]; then
+                echo "Container ${node} failed to become running+healthy"
+                docker compose --profile devnet ps -a
                 exit 1
               fi
-              docker network rm kyrax-partition-side-b
-              echo "Docker network partition healed: all four validators restored the full peer mesh"
-              exit 0
+            done
+          } 2>&1 | tee ci-logs/docker-boot.log
+
+      - name: Verify consensus finality, peer mesh, 2+2 network partition, and heal
+        run: |
+          set -o pipefail
+          {
+            finalized_ok=0
+            for i in $(seq 1 40); do
+              h1=$(curl -fsS --max-time 2 http://127.0.0.1:26657/status 2>/dev/null | jq -r '.finalized_height // 0' 2>/dev/null || echo 0)
+              h2=$(curl -fsS --max-time 2 http://127.0.0.1:26667/status 2>/dev/null | jq -r '.finalized_height // 0' 2>/dev/null || echo 0)
+              h3=$(curl -fsS --max-time 2 http://127.0.0.1:26677/status 2>/dev/null | jq -r '.finalized_height // 0' 2>/dev/null || echo 0)
+              h4=$(curl -fsS --max-time 2 http://127.0.0.1:26687/status 2>/dev/null | jq -r '.finalized_height // 0' 2>/dev/null || echo 0)
+              if [ "${h1}" -ge 2 ] && [ "${h2}" -ge 2 ] && [ "${h3}" -ge 2 ] && [ "${h4}" -ge 2 ]; then
+                finalized_ok=1
+                echo "All 4 Docker validators finalized >= 2 (${h1},${h2},${h3},${h4})"
+                break
+              fi
+              sleep 1
+            done
+            if [ "${finalized_ok}" -ne 1 ]; then
+              echo "Timed out waiting for all 4 validators to reach finalized_height >= 2"
+              exit 1
             fi
-            sleep 1
+
+            # Bounded poll for peer mesh convergence (tolerates transient RPC/sync jitter)
+            peers_ok=0
+            for i in $(seq 1 10); do
+              p1=$(curl -fsS --max-time 2 http://127.0.0.1:26657/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p2=$(curl -fsS --max-time 2 http://127.0.0.1:26667/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p3=$(curl -fsS --max-time 2 http://127.0.0.1:26677/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p4=$(curl -fsS --max-time 2 http://127.0.0.1:26687/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              if [ "${p1}" -eq 3 ] && [ "${p2}" -eq 3 ] && [ "${p3}" -eq 3 ] && [ "${p4}" -eq 3 ]; then
+                peers_ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${peers_ok}" -ne 1 ]; then
+              echo "Expected every Docker validator to have 3 connected peers; got ${p1},${p2},${p3},${p4}"
+              exit 1
+            fi
+
+            # Bounded poll for non-empty identical finalized block 2 hash across all 4 nodes
+            hash_ok=0
+            for i in $(seq 1 10); do
+              b1=$(curl -fsS --max-time 2 http://127.0.0.1:26657/api/v1/blocks/2 2>/dev/null | jq -r '.block_hash // empty' 2>/dev/null || true)
+              b2=$(curl -fsS --max-time 2 http://127.0.0.1:26667/api/v1/blocks/2 2>/dev/null | jq -r '.block_hash // empty' 2>/dev/null || true)
+              b3=$(curl -fsS --max-time 2 http://127.0.0.1:26677/api/v1/blocks/2 2>/dev/null | jq -r '.block_hash // empty' 2>/dev/null || true)
+              b4=$(curl -fsS --max-time 2 http://127.0.0.1:26687/api/v1/blocks/2 2>/dev/null | jq -r '.block_hash // empty' 2>/dev/null || true)
+              if [ -n "${b1}" ] && [ "${b1}" = "${b2}" ] && [ "${b1}" = "${b3}" ] && [ "${b1}" = "${b4}" ]; then
+                hash_ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${hash_ok}" -ne 1 ]; then
+              echo "Docker validators disagreed or returned empty finalized block 2 hash: '${b1}','${b2}','${b3}','${b4}'"
+              exit 1
+            fi
+
+            curl -fsS --max-time 2 http://127.0.0.1:9101/metrics | grep -q 'kyrax_is_live_network 0'
+            echo "Docker devnet peer topology and finalized block hash agreement verified"
+
+            # Enforce a real 2+2 network-layer split using separate Docker bridge networks.
+            compose_net=$(docker inspect kyrax-node-1 --format '{{range $name, $cfg := .NetworkSettings.Networks}}{{$name}}{{end}}')
+            if [ -z "${compose_net}" ]; then
+              echo "Could not determine Compose bridge network"
+              exit 1
+            fi
+            docker network create kyrax-partition-side-b
+            docker network connect kyrax-partition-side-b kyrax-node-3
+            docker network connect kyrax-partition-side-b kyrax-node-4
+            docker network disconnect "${compose_net}" kyrax-node-3
+            docker network disconnect "${compose_net}" kyrax-node-4
+
+            sleep 6
+            split_ok=0
+            for i in $(seq 1 10); do
+              p1=$(curl -fsS --max-time 2 http://127.0.0.1:26657/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p2=$(curl -fsS --max-time 2 http://127.0.0.1:26667/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p3=$(curl -fsS --max-time 2 http://127.0.0.1:26677/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p4=$(curl -fsS --max-time 2 http://127.0.0.1:26687/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              if [ "${p1}" -eq 1 ] && [ "${p2}" -eq 1 ] && [ "${p3}" -eq 1 ] && [ "${p4}" -eq 1 ]; then
+                split_ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${split_ok}" -ne 1 ]; then
+              echo "Expected isolated 2+2 peer groups (one peer per node); got ${p1},${p2},${p3},${p4}"
+              exit 1
+            fi
+
+            h1_before=$(curl -fsS --max-time 2 http://127.0.0.1:26657/status | jq -r '.finalized_height // empty')
+            h2_before=$(curl -fsS --max-time 2 http://127.0.0.1:26667/status | jq -r '.finalized_height // empty')
+            h3_before=$(curl -fsS --max-time 2 http://127.0.0.1:26677/status | jq -r '.finalized_height // empty')
+            h4_before=$(curl -fsS --max-time 2 http://127.0.0.1:26687/status | jq -r '.finalized_height // empty')
+            test -n "${h1_before}" && test -n "${h2_before}" && test -n "${h3_before}" && test -n "${h4_before}"
+            sleep 6
+            h1_after=$(curl -fsS --max-time 2 http://127.0.0.1:26657/status | jq -r '.finalized_height // empty')
+            h2_after=$(curl -fsS --max-time 2 http://127.0.0.1:26667/status | jq -r '.finalized_height // empty')
+            h3_after=$(curl -fsS --max-time 2 http://127.0.0.1:26677/status | jq -r '.finalized_height // empty')
+            h4_after=$(curl -fsS --max-time 2 http://127.0.0.1:26687/status | jq -r '.finalized_height // empty')
+            test -n "${h1_after}" && test -n "${h2_after}" && test -n "${h3_after}" && test -n "${h4_after}"
+            if [ "${h1_before}" -ne "${h1_after}" ] || [ "${h2_before}" -ne "${h2_after}" ] || [ "${h3_before}" -ne "${h3_after}" ] || [ "${h4_before}" -ne "${h4_after}" ]; then
+              echo "A 2+2 partition advanced finality after the drain window: before=${h1_before},${h2_before},${h3_before},${h4_before}; after=${h1_after},${h2_after},${h3_after},${h4_after}"
+              exit 1
+            fi
+            echo "Docker network-layer 2+2 split: peer isolation and no post-drain finality verified"
+
+            docker network connect "${compose_net}" kyrax-node-3
+            docker network connect "${compose_net}" kyrax-node-4
+            docker network disconnect kyrax-partition-side-b kyrax-node-3
+            docker network disconnect kyrax-partition-side-b kyrax-node-4
+            healed_ok=0
+            for i in $(seq 1 40); do
+              p1=$(curl -fsS --max-time 2 http://127.0.0.1:26657/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p2=$(curl -fsS --max-time 2 http://127.0.0.1:26667/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p3=$(curl -fsS --max-time 2 http://127.0.0.1:26677/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              p4=$(curl -fsS --max-time 2 http://127.0.0.1:26687/status 2>/dev/null | jq -r '.connected_peers // -1' 2>/dev/null || echo -1)
+              if [ "${p1}" -eq 3 ] && [ "${p2}" -eq 3 ] && [ "${p3}" -eq 3 ] && [ "${p4}" -eq 3 ]; then
+                healed_ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${healed_ok}" -ne 1 ]; then
+              echo "Validators did not restore full peer mesh after healing: ${p1},${p2},${p3},${p4}"
+              exit 1
+            fi
+            docker network rm kyrax-partition-side-b
+            echo "Docker network partition healed: all four validators restored the full peer mesh"
+          } 2>&1 | tee ci-logs/docker-consensus-partition.log
+
+      - name: Boot Web Portal and verify LIVE_LOCAL_DEVNET, DEGRADED, and DISCONNECTED transitions
+        run: |
+          set -o pipefail
+          {
+            docker compose --profile devnet up -d kyrax-portal
+            portal_healthy=0
+            for i in $(seq 1 90); do
+              health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' kyrax-developer-portal 2>/dev/null || echo missing)
+              if [ "${health}" = "healthy" ] && curl -fsS --max-time 2 http://127.0.0.1:3000/healthz >/dev/null 2>&1; then
+                portal_healthy=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${portal_healthy}" -ne 1 ]; then
+              echo "kyrax-developer-portal failed to become healthy"
+              docker compose --profile devnet ps -a
+              exit 1
+            fi
+
+            # Read actual target_block_time_ms from live Rust RPC and generated genesis file (no hardcoded 1000ms)
+            node_bt=$(curl -fsS --max-time 2 http://127.0.0.1:26657/status | jq -r '.target_block_time_ms // empty')
+            genesis_bt=$(docker exec kyrax-node-1 jq -r '.target_block_time_ms // empty' /shared/genesis.json)
+            if [ -z "${node_bt}" ] || [ -z "${genesis_bt}" ] || [ "${node_bt}" -lt 250 ] || [ "${node_bt}" -ne "${genesis_bt}" ]; then
+              echo "Invalid or mismatched target_block_time_ms: node_rpc='${node_bt}' genesis='${genesis_bt}'"
+              exit 1
+            fi
+            echo "Verified target_block_time_ms=${node_bt}ms matches both Rust RPC and /shared/genesis.json"
+
+            # 1. Transition check: LIVE_LOCAL_DEVNET (4/4 validators online)
+            live_ok=0
+            for i in $(seq 1 15); do
+              net_live=$(curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/network 2>/dev/null || true)
+              if [ -n "${net_live}" ] && echo "${net_live}" | jq -e --argjson bt "${node_bt}" '
+                .dataSource == "LIVE_LOCAL_DEVNET" and
+                .isLiveBlockchain == false and
+                .data.consensusStatus == "RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE" and
+                .data.targetBlockTimeMs == $bt and
+                .data.targetBlockTimeSource == "live-node-rpc"
+              ' >/dev/null 2>&1; then
+                live_ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${live_ok}" -ne 1 ]; then
+              echo "Portal failed to reach LIVE_LOCAL_DEVNET with targetBlockTimeMs=${node_bt}: ${net_live}"
+              exit 1
+            fi
+
+            blks_live=$(curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/blocks)
+            echo "${blks_live}" | jq -e '
+              .dataSource == "LIVE_LOCAL_DEVNET" and
+              (.data | length >= 2) and
+              .data[0].transactionsRoot == null and
+              .data[0].stateRoot == null and
+              .data[0].timestamp == null
+            ' >/dev/null
+
+            nodes_live=$(curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/devnet/nodes)
+            echo "${nodes_live}" | jq -e '
+              .dataSource == "LIVE_LOCAL_DEVNET" and
+              (.data | map(select(.online == true)) | length == 4)
+            ' >/dev/null
+
+            sim_data=$(curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/simulation/dataset)
+            echo "${sim_data}" | jq -e '.dataSource == "SIMULATED" and .isLiveBlockchain == false' >/dev/null
+            echo "Verified LIVE_LOCAL_DEVNET (4/4 online) and isolated SIMULATED endpoint"
+
+            # 2. Transition check: DEGRADED (1/4 stopped, 3/4 online, LIVE_LOCAL_DEVNET failover)
+            docker compose --profile devnet stop kyrax-node-4
+            degraded_ok=0
+            for i in $(seq 1 15); do
+              nodes_degraded=$(curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/devnet/nodes 2>/dev/null || true)
+              if [ -n "${nodes_degraded}" ] && echo "${nodes_degraded}" | jq -e '
+                .dataSource == "LIVE_LOCAL_DEVNET" and
+                (.data | map(select(.online == true)) | length == 3) and
+                (.data | map(select(.online == false and .status == "Disconnected")) | length == 1)
+              ' >/dev/null 2>&1; then
+                degraded_ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${degraded_ok}" -ne 1 ]; then
+              echo "Portal failed to reflect DEGRADED state (3 online, 1 Disconnected) within 15s: ${nodes_degraded}"
+              exit 1
+            fi
+            net_failover=$(curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/network)
+            echo "${net_failover}" | jq -e --argjson bt "${node_bt}" '.dataSource == "LIVE_LOCAL_DEVNET" and .data.targetBlockTimeMs == $bt' >/dev/null
+            echo "Verified DEGRADED transition (kyrax-node-4 Disconnected, 3/4 failover LIVE_LOCAL_DEVNET)"
+
+            # 3. Transition check: DISCONNECTED (0/4 validators online, no fake chain data)
+            docker compose --profile devnet stop kyrax-node-1 kyrax-node-2 kyrax-node-3
+            disc_ok=0
+            for i in $(seq 1 15); do
+              net_disc=$(curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/network 2>/dev/null || true)
+              if [ -n "${net_disc}" ] && echo "${net_disc}" | jq -e --argjson bt "${genesis_bt}" '
+                .dataSource == "DISCONNECTED" and
+                .data.blockHeight == 0 and
+                .data.activeValidators == 0 and
+                .data.targetBlockTimeMs == $bt
+              ' >/dev/null 2>&1; then
+                disc_ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${disc_ok}" -ne 1 ]; then
+              echo "Portal failed to transition to DISCONNECTED within 15s: ${net_disc}"
+              exit 1
+            fi
+
+            blks_disc=$(curl -fsS --max-time 2 http://127.0.0.1:3000/api/v1/blocks)
+            echo "${blks_disc}" | jq -e '.dataSource == "DISCONNECTED" and (.data | length == 0)' >/dev/null
+
+            blk1_code=$(curl -sS --max-time 2 -o /tmp/blk1.json -w '%{http_code}' http://127.0.0.1:3000/api/v1/blocks/1)
+            test "${blk1_code}" -eq 503
+            jq -e '.dataSource == "DISCONNECTED" and .errorCode == "RPC_DISCONNECTED"' /tmp/blk1.json >/dev/null
+            echo "Verified DISCONNECTED transition (0/4 online, empty blocks, HTTP 503 RPC_DISCONNECTED)"
+          } 2>&1 | tee ci-logs/docker-portal-transitions.log
+
+      - name: Capture Docker failure diagnostics and logs
+        if: failure()
+        run: |
+          mkdir -p ci-logs
+          docker compose --profile devnet ps -a > ci-logs/docker-ps.log 2>&1 || true
+          docker network ls > ci-logs/docker-networks.log 2>&1 || true
+          docker compose --profile devnet logs --no-color > ci-logs/docker-compose.log 2>&1 || true
+          for node in kyrax-node-1 kyrax-node-2 kyrax-node-3 kyrax-node-4 kyrax-developer-portal; do
+            docker inspect "${node}" > "ci-logs/inspect-${node}.json" 2>&1 || true
           done
-          docker compose --profile devnet logs --tail=50
-          exit 1
 
-      - name: Tear down devnet containers
+      - name: Upload Docker CI failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-devnet-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Tear down devnet containers and verify clean shutdown
         if: always()
-        run: docker compose --profile devnet down -v
-
+        run: |
+          docker network rm kyrax-partition-side-b 2>/dev/null || true
+          docker compose --profile devnet down -v --remove-orphans
+          remaining=$(docker compose --profile devnet ps -aq || true)
+          if [ -n "${remaining}" ]; then
+            echo "Residual containers remain after teardown: ${remaining}"
+            exit 1
+          fi
+          echo "Docker devnet cleanly torn down"

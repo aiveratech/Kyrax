@@ -1,5 +1,6 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -28,7 +29,15 @@ const DEFAULT_NODE_RPCS = [
   'http://127.0.0.1:26687',
 ];
 
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+}
+
 function parseConfiguredRpcUrls(): string[] {
+  const allowRemote =
+    process.env.KYRAX_ALLOW_REMOTE_RPC === '1' ||
+    process.env.KYRAX_ALLOW_REMOTE_RPC?.toLowerCase() === 'true';
   const raw = process.env.KYRAX_NODE_RPCS;
   if (!raw || !raw.trim()) return DEFAULT_NODE_RPCS;
   const parsed: string[] = [];
@@ -36,9 +45,12 @@ function parseConfiguredRpcUrls(): string[] {
     const trimmed = item.trim().replace(/\/+$/, '');
     try {
       const u = new URL(trimmed);
-      if (u.protocol === 'http:' || u.protocol === 'https:') {
-        parsed.push(u.origin);
+      if (u.username || u.password) continue;
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      if (!allowRemote && !isLoopbackHostname(u.hostname)) {
+        continue;
       }
+      parsed.push(u.origin);
     } catch {
       // Ignore malformed RPC URL entry
     }
@@ -49,14 +61,20 @@ function parseConfiguredRpcUrls(): string[] {
 const NODE_RPC_URLS = parseConfiguredRpcUrls();
 
 const DISCLAIMER_SIM =
-  'SIMULATED / DISCONNECTED: Yerel KYRAX Rust node RPC bağlantısı yok. Aşağıdaki veriler simülasyon amaçlıdır; ekonomik değer taşımaz.';
+  'SIMULATED: Ayrı simülasyon uç noktası verisidir (/api/v1/simulation/*). Gerçek blockchain verisi değildir ve ekonomik değer taşımaz.';
+const DISCLAIMER_DISCONNECTED =
+  'DISCONNECTED: Yerel KYRAX Rust node RPC bağlantısı doğrulanmadı; zincir verisi sunulmamaktadır.';
 const DISCLAIMER_LIVE_DEVNET =
   'LIVE_LOCAL_DEVNET (RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE): Yerel KYRAX Rust node RPC kümesine bağlı; Mainnet değildir, ekonomik değer taşımaz.';
 
 function envelope<T>(
   data: T,
   dataSource: DataSourceMode = 'SIMULATED',
-  disclaimer = dataSource === 'LIVE_LOCAL_DEVNET' ? DISCLAIMER_LIVE_DEVNET : DISCLAIMER_SIM
+  disclaimer = dataSource === 'LIVE_LOCAL_DEVNET'
+    ? DISCLAIMER_LIVE_DEVNET
+    : dataSource === 'DISCONNECTED'
+    ? DISCLAIMER_DISCONNECTED
+    : DISCLAIMER_SIM
 ): ApiEnvelope<T> {
   return {
     apiVersion: 'v1',
@@ -97,6 +115,7 @@ interface RustNodeStatus {
   rejected_invalid_messages: number;
   halted?: boolean;
   halted_reason?: string | null;
+  target_block_time_ms?: number | null;
 }
 
 interface RustBlockSummary {
@@ -132,6 +151,90 @@ interface RustPeersResponse {
   known_peer_addrs: string[];
 }
 
+function isVerifiedRustNodeStatus(payload: unknown): payload is RustNodeStatus {
+  if (!payload || typeof payload !== 'object') return false;
+  const st = payload as Partial<RustNodeStatus>;
+  return (
+    typeof st.node_id === 'string' &&
+    st.node_id.length > 0 &&
+    typeof st.chain_id === 'string' &&
+    st.chain_id.length > 0 &&
+    st.consensus_status === 'RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE' &&
+    st.is_live_network === false &&
+    typeof st.finalized_height === 'number' &&
+    Number.isFinite(st.finalized_height) &&
+    typeof st.current_height === 'number' &&
+    Number.isFinite(st.current_height)
+  );
+}
+
+function resolveTargetBlockTimeMs(liveStatus?: RustNodeStatus): {
+  ms: number | null;
+  source: string;
+} {
+  if (
+    typeof liveStatus?.target_block_time_ms === 'number' &&
+    Number.isFinite(liveStatus.target_block_time_ms) &&
+    liveStatus.target_block_time_ms >= 250
+  ) {
+    return { ms: liveStatus.target_block_time_ms, source: 'live-node-rpc' };
+  }
+
+  const candidateFiles = [
+    process.env.KYRAX_GENESIS_FILE?.trim(),
+    path.resolve(__dirname, '.local-devnet/genesis.json'),
+    path.resolve(__dirname, 'devnet/genesis.example.json'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const filePath of candidateFiles) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+        target_block_time_ms?: unknown;
+      };
+      if (
+        typeof parsed.target_block_time_ms === 'number' &&
+        Number.isFinite(parsed.target_block_time_ms) &&
+        parsed.target_block_time_ms >= 250
+      ) {
+        return {
+          ms: parsed.target_block_time_ms,
+          source: path.relative(__dirname, filePath) || path.basename(filePath),
+        };
+      }
+    } catch {
+      // Ignore malformed genesis candidate and try next source
+    }
+  }
+
+  const envMs = Number(process.env.KYRAX_TARGET_BLOCK_TIME_MS);
+  if (Number.isFinite(envMs) && envMs >= 250) {
+    return { ms: Math.floor(envMs), source: 'KYRAX_TARGET_BLOCK_TIME_MS' };
+  }
+
+  return { ms: null, source: 'unavailable' };
+}
+
+function parsePortFromUrl(rawUrl: string, fallbackPort: number): number {
+  try {
+    const u = new URL(rawUrl);
+    if (u.port) {
+      const p = Number(u.port);
+      if (Number.isInteger(p) && p > 0) return p;
+    }
+    return u.protocol === 'https:' ? 443 : u.protocol === 'http:' ? 80 : fallbackPort;
+  } catch {
+    return fallbackPort;
+  }
+}
+
+function parsePortFromSocketAddr(addr: string, fallbackPort: number): number {
+  const idx = addr.lastIndexOf(':');
+  if (idx === -1) return fallbackPort;
+  const p = Number(addr.slice(idx + 1));
+  return Number.isInteger(p) && p > 0 ? p : fallbackPort;
+}
+
 async function fetchNodeJson<T>(baseUrl: string, rpcPath: string, timeoutMs = 600): Promise<T | null> {
   try {
     const res = await fetch(`${baseUrl}${rpcPath}`, {
@@ -153,6 +256,42 @@ async function fetchFirstReachable<T>(rpcPath: string): Promise<{ url: string; p
   );
   const hit = results.find((r) => r.payload !== null);
   return hit && hit.payload ? { url: hit.url, payload: hit.payload } : null;
+}
+
+async function fetchVerifiedLiveStatus(): Promise<{ url: string; payload: RustNodeStatus } | null> {
+  const results = await Promise.all(
+    NODE_RPC_URLS.map(async (url) => ({
+      url,
+      payload: await fetchNodeJson<unknown>(url, '/status'),
+    }))
+  );
+  const hit = results.find((r) => isVerifiedRustNodeStatus(r.payload));
+  return hit && isVerifiedRustNodeStatus(hit.payload)
+    ? { url: hit.url, payload: hit.payload }
+    : null;
+}
+
+function mapLiveRustBlock(
+  b: RustBlockSummary,
+  idx: number,
+  arr: RustBlockSummary[]
+): SimulatedBlock {
+  const nextParent = b.prev_block_hash || arr[idx + 1]?.block_hash || `0x${'0'.repeat(64)}`;
+  const proposerAddr = b.header_proposer || b.voters[0] || 'unknown';
+  return {
+    height: b.height,
+    round: b.header_round ?? b.round ?? b.commit_qc?.round ?? 0,
+    hash: b.block_hash,
+    parentHash: nextParent,
+    transactionsRoot: null,
+    stateRoot: null,
+    proposerAddress: proposerAddr,
+    proposerLabel: `QC Voters: ${b.voter_count}`,
+    timestamp: null,
+    txCount: 0,
+    finalityStatus: 'Finalized (Live Devnet)',
+    sizeBytes: 512 + b.voter_count * 128,
+  };
 }
 
 // Deterministic pseudo-hash helper for clearly labeled simulation fixtures (NOT cryptography)
@@ -273,7 +412,7 @@ const TRANSACTIONS: SimulatedTransaction[] = BLOCKS.flatMap((block, bi) =>
     return {
       hash: simHex(`tx-${block.height}-${ti}`),
       blockHeight: block.height,
-      timestamp: block.timestamp,
+      timestamp: block.timestamp ?? new Date(BASE_TIME - bi * 2400).toISOString(),
       sender,
       recipient,
       amountBaseUnits: ((block.height * 17 + ti * 250) % 4800) + 120,
@@ -510,11 +649,106 @@ function runConsensusSimulation(
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use((_req: Request, res: Response, next) => {
+  app.set('trust proxy', 1);
+
+  const apiBuckets = new Map<string, { count: number; resetAt: number }>();
+  const simBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  function checkRateLimit(
+    buckets: Map<string, { count: number; resetAt: number }>,
+    key: string,
+    limit: number,
+    windowMs: number
+  ): { allowed: boolean; retryAfterSec: number } {
+    const now = Date.now();
+    const cur = buckets.get(key);
+    if (!cur || cur.resetAt <= now) {
+      if (buckets.size > 4096) buckets.clear();
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    if (cur.count >= limit) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((cur.resetAt - now) / 1000)),
+      };
+    }
+    cur.count += 1;
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  function constantTimeTokenMatch(provided: string, expected: string): boolean {
+    const a = Buffer.from(provided);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Vary', 'Origin');
     next();
   });
+
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    const originHeader = req.get('origin');
+    if (originHeader && req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+      try {
+        const originHost = new URL(originHeader).host;
+        const expectedHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+        const appUrlHost = process.env.APP_URL ? new URL(process.env.APP_URL).host : '';
+        if (originHost !== expectedHost && (!appUrlHost || originHost !== appUrlHost)) {
+          res.status(403).json({
+            errorCode: 'CORS_ORIGIN_FORBIDDEN',
+            message: 'Çapraz kaynaklı (cross-origin) yazma isteği reddedildi.',
+          });
+          return;
+        }
+      } catch {
+        res.status(403).json({
+          errorCode: 'CORS_ORIGIN_INVALID',
+          message: 'Geçersiz Origin başlığı.',
+        });
+        return;
+      }
+    }
+
+    const portalToken = process.env.KYRAX_PORTAL_API_TOKEN?.trim();
+    if (portalToken) {
+      const authHeader = req.get('authorization') || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!token || !constantTimeTokenMatch(token, portalToken)) {
+        res.status(401).json({
+          errorCode: 'UNAUTHORIZED',
+          message: 'Geçerli Bearer API token gereklidir.',
+        });
+        return;
+      }
+    }
+
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const isSimPost = req.method === 'POST' && req.path === '/v1/consensus/simulate';
+    const rl = checkRateLimit(
+      isSimPost ? simBuckets : apiBuckets,
+      clientIp,
+      isSimPost ? 30 : 120,
+      60_000
+    );
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({
+        errorCode: 'RATE_LIMITED',
+        message: 'Çok fazla API isteği; lütfen kısa süre sonra tekrar deneyin.',
+      });
+      return;
+    }
+
+    next();
+  });
+
   app.use(express.json({ limit: '256kb' }));
   app.use((err: Error & { status?: number }, _req: Request, res: Response, next: NextFunction) => {
     if (err instanceof SyntaxError && err.status === 400) {
@@ -537,9 +771,9 @@ async function startServer() {
     });
   });
 
-  // Standardized /api/v1/* endpoints: live local Rust node RPC with honest DISCONNECTED/SIMULATED fallback
+  // Standardized /api/v1/* endpoints: strictly verified live local Rust node RPC or honest DISCONNECTED
   app.get('/api/v1/health', async (_req: Request, res: Response) => {
-    const live = await fetchFirstReachable<RustNodeStatus>('/status');
+    const live = await fetchVerifiedLiveStatus();
     if (live) {
       const halted = Boolean(live.payload.halted);
       res.status(halted ? 503 : 200).json(
@@ -566,7 +800,7 @@ async function startServer() {
       envelope(
         {
           status: 'disconnected',
-          service: 'kyrax-portal-simulation-api',
+          service: 'kyrax-portal-api',
           phase: 'PHASE_7_SECURITY_TESTNET_PREP',
           rustNodeConnected: false,
           consensusStatus: 'RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE',
@@ -577,17 +811,19 @@ async function startServer() {
   });
 
   app.get('/api/v1/network', async (_req: Request, res: Response) => {
-    const live = await fetchFirstReachable<RustNodeStatus>('/status');
+    const live = await fetchVerifiedLiveStatus();
     if (live) {
       const vals = await fetchNodeJson<RustValidatorEntry[]>(live.url, '/api/v1/validators');
-      const totalVals = vals ? vals.length : 4;
-      const activeVals = vals ? vals.filter((v) => v.active).length : 4;
+      const totalVals = Array.isArray(vals) ? vals.length : 0;
+      const activeVals = Array.isArray(vals) ? vals.filter((v) => v.active).length : 0;
+      const blockTime = resolveTargetBlockTimeMs(live.payload);
       const overview: NetworkOverview = {
         chainId: live.payload.chain_id,
         phase: 'Multi-Process Local Devnet (Noise XX TCP · BFT)',
         consensusStatus: live.payload.consensus_status,
         blockHeight: live.payload.current_height,
-        targetBlockTimeMs: 400,
+        targetBlockTimeMs: blockTime.ms,
+        targetBlockTimeSource: blockTime.source,
         activeValidators: activeVals,
         totalValidators: totalVals,
         networkHealthLabel: live.payload.halted
@@ -606,50 +842,39 @@ async function startServer() {
       return;
     }
 
+    const blockTime = resolveTargetBlockTimeMs();
     const overview: NetworkOverview = {
       chainId: process.env.KYRAX_CHAIN_ID || 'kyrax-local-devnet-0',
-      phase: 'Phase 7 — Security & Testnet Prep (Simulated Fallback)',
+      phase: 'Phase 7 — Security & Testnet Prep (RPC Bağlı Değil)',
       consensusStatus: 'RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE',
-      blockHeight: TOP_HEIGHT,
-      targetBlockTimeMs: 2400,
-      activeValidators: VALIDATORS.filter((v) => v.status === 'Active (Simulated)').length,
-      totalValidators: VALIDATORS.length,
-      networkHealthLabel: 'DISCONNECTED (Canlı Rust Node RPC bulunamadı · SIMULATED)',
+      blockHeight: 0,
+      targetBlockTimeMs: blockTime.ms,
+      targetBlockTimeSource: blockTime.source,
+      activeValidators: 0,
+      totalValidators: 0,
+      networkHealthLabel: 'DISCONNECTED (Canlı Rust Node RPC bulunamadı)',
       networkMode: process.env.KYRAX_NETWORK || 'local-devnet',
       connectionState: 'DISCONNECTED',
       peerCountSimulated: 0,
       pendingTransactions: 0,
-      finalizedHeight: TOP_HEIGHT - 1,
-      rustToolchainNote: 'Yerel Rust node başlatmak için: ./scripts/start-local-devnet.sh start',
+      finalizedHeight: 0,
+      rustToolchainNote:
+        'Canlı düğüm bağlı değil. Başlatmak için: ./scripts/start-local-devnet.sh start · Simülasyon için: /api/v1/simulation/dataset',
     };
-    res.json(envelope(overview, 'SIMULATED'));
+    res.json(envelope(overview, 'DISCONNECTED'));
   });
 
   app.get('/api/v1/blocks', async (_req: Request, res: Response) => {
-    const live = await fetchFirstReachable<RustBlockSummary[]>('/api/v1/blocks');
-    if (live && Array.isArray(live.payload)) {
-      const mapped: SimulatedBlock[] = live.payload.map((b, idx, arr) => {
-        const nextParent = b.prev_block_hash ?? arr[idx + 1]?.block_hash ?? `0x${'0'.repeat(64)}`;
-        const proposerAddr = b.header_proposer ?? b.voters[0] ?? 'unknown';
-        return {
-          height: b.height,
-          round: b.header_round ?? b.round ?? b.commit_qc?.round ?? 0,
-          hash: b.block_hash,
-          parentHash: nextParent,
-          transactionsRoot: `0x${'0'.repeat(64)}`,
-          stateRoot: b.block_hash,
-          proposerAddress: proposerAddr,
-          proposerLabel: `QC Voters: ${b.voter_count}`,
-          timestamp: new Date().toISOString(),
-          txCount: 0,
-          finalityStatus: 'Finalized (Live Devnet)',
-          sizeBytes: 512 + b.voter_count * 128,
-        };
-      });
-      res.json(envelope(mapped, 'LIVE_LOCAL_DEVNET'));
-      return;
+    const live = await fetchVerifiedLiveStatus();
+    if (live) {
+      const blocks = await fetchNodeJson<RustBlockSummary[]>(live.url, '/api/v1/blocks');
+      if (Array.isArray(blocks)) {
+        const mapped = blocks.map(mapLiveRustBlock);
+        res.json(envelope(mapped, 'LIVE_LOCAL_DEVNET'));
+        return;
+      }
     }
-    res.json(envelope(BLOCKS, 'SIMULATED'));
+    res.json(envelope<SimulatedBlock[]>([], 'DISCONNECTED'));
   });
 
   app.get('/api/v1/blocks/:height', async (req: Request, res: Response) => {
@@ -658,92 +883,136 @@ async function startServer() {
       res.status(400).json({ errorCode: 'INVALID_HEIGHT', message: 'Blok yüksekliği pozitif bir tam sayı olmalıdır.' });
       return;
     }
-    const live = await fetchFirstReachable<RustBlockSummary>(`/api/v1/blocks/${h}`);
-    if (live) {
-      const b = live.payload;
-      const mapped: SimulatedBlock = {
-        height: b.height,
-        round: b.header_round ?? b.round ?? b.commit_qc?.round ?? 0,
-        hash: b.block_hash,
-        parentHash: b.prev_block_hash ?? `0x${'0'.repeat(64)}`,
-        transactionsRoot: `0x${'0'.repeat(64)}`,
-        stateRoot: b.block_hash,
-        proposerAddress: b.header_proposer ?? b.voters[0] ?? 'unknown',
-        proposerLabel: `QC Voters: ${b.voter_count}`,
-        timestamp: new Date().toISOString(),
-        txCount: 0,
-        finalityStatus: 'Finalized (Live Devnet)',
-        sizeBytes: 512 + b.voter_count * 128,
-      };
-      res.json(envelope({ block: mapped, transactions: [] }, 'LIVE_LOCAL_DEVNET'));
+    const live = await fetchVerifiedLiveStatus();
+    if (!live) {
+      res.status(503).json({
+        ...envelope(null, 'DISCONNECTED'),
+        errorCode: 'RPC_DISCONNECTED',
+        message: 'Canlı Rust düğüm RPC bağlantısı yok; blok verisi sunulmuyor.',
+      });
       return;
     }
-    const found = BLOCKS.find((b) => b.height === h);
-    if (!found) {
-      res.status(404).json({ errorCode: 'BLOCK_NOT_FOUND', message: `Blok #${h} bulunamadı.` });
+    const b = await fetchNodeJson<RustBlockSummary>(live.url, `/api/v1/blocks/${h}`);
+    if (!b) {
+      res.status(404).json({ errorCode: 'BLOCK_NOT_FOUND', message: `Blok #${h} kesinleşmiş bloklarda bulunamadı.` });
       return;
     }
-    const txs = TRANSACTIONS.filter((t) => t.blockHeight === h);
-    res.json(envelope({ block: found, transactions: txs }, 'SIMULATED'));
+    const mapped = mapLiveRustBlock(b, 0, [b]);
+    res.json(envelope({ block: mapped, transactions: [] }, 'LIVE_LOCAL_DEVNET'));
   });
 
   app.get('/api/v1/transactions', async (_req: Request, res: Response) => {
-    const live = await fetchFirstReachable<RustNodeStatus>('/status');
+    const live = await fetchVerifiedLiveStatus();
     if (live) {
-      res.json(envelope([], 'LIVE_LOCAL_DEVNET'));
+      res.json(envelope<SimulatedTransaction[]>([], 'LIVE_LOCAL_DEVNET'));
       return;
     }
-    res.json(envelope(TRANSACTIONS, 'SIMULATED'));
+    res.json(envelope<SimulatedTransaction[]>([], 'DISCONNECTED'));
   });
 
-  app.get('/api/v1/transactions/:hash', (req: Request, res: Response) => {
-    const hash = String(req.params.hash);
-    const found = TRANSACTIONS.find((t) => t.hash === hash);
-    if (!found) {
-      res.status(404).json({ errorCode: 'TX_NOT_FOUND', message: 'İşlem hash değeri bulunamadı.' });
+  app.get('/api/v1/transactions/:hash', async (_req: Request, res: Response) => {
+    const live = await fetchVerifiedLiveStatus();
+    if (!live) {
+      res.status(503).json({
+        ...envelope(null, 'DISCONNECTED'),
+        errorCode: 'RPC_DISCONNECTED',
+        message: 'Canlı Rust düğüm RPC bağlantısı yok; işlem verisi sunulmuyor.',
+      });
       return;
     }
-    res.json(envelope(found, 'SIMULATED'));
+    res.status(404).json({
+      ...envelope(null, 'LIVE_LOCAL_DEVNET'),
+      errorCode: 'TX_NOT_FOUND',
+      message: 'Devnet QC bloklarında kullanıcı işlem endeksi henüz bulunmuyor.',
+    });
   });
 
   app.get('/api/v1/validators', async (_req: Request, res: Response) => {
-    const live = await fetchFirstReachable<RustValidatorEntry[]>('/api/v1/validators');
-    if (live && Array.isArray(live.payload) && live.payload.length > 0) {
-      const totalPower = live.payload.reduce((acc, v) => acc + v.voting_power, 0) || 1;
-      const mapped: SimulatedValidator[] = live.payload.map((v) => ({
-        id: v.id,
-        label: v.is_self ? `${v.id} (Primary RPC)` : v.id,
-        address: v.address,
-        votingPower: v.voting_power,
-        sharePercent: Number(((v.voting_power / totalPower) * 100).toFixed(1)),
-        status: 'Active (Live Devnet)',
-        uptimePercent: 100.0,
-        proposedBlocks: 0,
-        regionLabel: 'Local OS Process (Noise XX)',
-        softwareVersion: 'kyrax-node 0.1.0 (devnet)',
-      }));
-      res.json(envelope(mapped, 'LIVE_LOCAL_DEVNET'));
-      return;
+    const live = await fetchVerifiedLiveStatus();
+    if (live) {
+      const [vals, blocks] = await Promise.all([
+        fetchNodeJson<RustValidatorEntry[]>(live.url, '/api/v1/validators'),
+        fetchNodeJson<RustBlockSummary[]>(live.url, '/api/v1/blocks'),
+      ]);
+      if (Array.isArray(vals)) {
+        const proposalCounts = new Map<string, number>();
+        if (Array.isArray(blocks)) {
+          for (const b of blocks) {
+            if (b.header_proposer) {
+              proposalCounts.set(
+                b.header_proposer,
+                (proposalCounts.get(b.header_proposer) ?? 0) + 1
+              );
+            }
+          }
+        }
+        const totalPower = vals.reduce((acc, v) => acc + v.voting_power, 0) || 1;
+        const mapped: SimulatedValidator[] = vals.map((v) => ({
+          id: v.id,
+          label: v.is_self ? `${v.id} (Primary RPC)` : v.id,
+          address: v.address,
+          votingPower: v.voting_power,
+          sharePercent: Number(((v.voting_power / totalPower) * 100).toFixed(1)),
+          status: v.active ? 'Active (Live Devnet)' : 'Offline Test',
+          uptimePercent: null,
+          proposedBlocks: Array.isArray(blocks) ? (proposalCounts.get(v.address) ?? 0) : null,
+          regionLabel: 'Local OS Process (Noise XX)',
+          softwareVersion: 'kyrax-node 0.1.0 (devnet)',
+        }));
+        res.json(envelope(mapped, 'LIVE_LOCAL_DEVNET'));
+        return;
+      }
     }
-    res.json(envelope(VALIDATORS, 'SIMULATED'));
+    res.json(envelope<SimulatedValidator[]>([], 'DISCONNECTED'));
   });
 
-  app.get('/api/v1/validators/:id', (req: Request, res: Response) => {
+  app.get('/api/v1/validators/:id', async (req: Request, res: Response) => {
     const id = String(req.params.id);
-    const found = VALIDATORS.find((v) => v.id === id || v.address === id);
-    if (!found) {
-      res.status(404).json({ errorCode: 'VALIDATOR_NOT_FOUND', message: 'Doğrulayıcı bulunamadı.' });
+    const live = await fetchVerifiedLiveStatus();
+    if (!live) {
+      res.status(503).json({
+        ...envelope(null, 'DISCONNECTED'),
+        errorCode: 'RPC_DISCONNECTED',
+        message: 'Canlı Rust düğüm RPC bağlantısı yok; doğrulayıcı verisi sunulmuyor.',
+      });
       return;
     }
-    const proposed = BLOCKS.filter((b) => b.proposerAddress === found.address);
-    res.json(envelope({ validator: found, recentProposedBlocks: proposed }, 'SIMULATED'));
+    const [vals, blocks] = await Promise.all([
+      fetchNodeJson<RustValidatorEntry[]>(live.url, '/api/v1/validators'),
+      fetchNodeJson<RustBlockSummary[]>(live.url, '/api/v1/blocks'),
+    ]);
+    const match = Array.isArray(vals) ? vals.find((v) => v.id === id || v.address === id) : undefined;
+    if (!match || !vals) {
+      res.status(404).json({ errorCode: 'VALIDATOR_NOT_FOUND', message: 'Canlı doğrulayıcı bulunamadı.' });
+      return;
+    }
+    const totalPower = vals.reduce((acc, v) => acc + v.voting_power, 0) || 1;
+    const recentProposedBlocks = Array.isArray(blocks)
+      ? blocks.filter((b) => b.header_proposer === match.address).map(mapLiveRustBlock)
+      : [];
+    const validator: SimulatedValidator = {
+      id: match.id,
+      label: match.is_self ? `${match.id} (Primary RPC)` : match.id,
+      address: match.address,
+      votingPower: match.voting_power,
+      sharePercent: Number(((match.voting_power / totalPower) * 100).toFixed(1)),
+      status: match.active ? 'Active (Live Devnet)' : 'Offline Test',
+      uptimePercent: null,
+      proposedBlocks: Array.isArray(blocks) ? recentProposedBlocks.length : null,
+      regionLabel: 'Local OS Process (Noise XX)',
+      softwareVersion: 'kyrax-node 0.1.0 (devnet)',
+    };
+    res.json(envelope({ validator, recentProposedBlocks }, 'LIVE_LOCAL_DEVNET'));
   });
 
   app.get('/api/v1/peers', async (_req: Request, res: Response) => {
-    const live = await fetchFirstReachable<RustPeersResponse>('/api/v1/peers');
+    const live = await fetchVerifiedLiveStatus();
     if (live) {
-      res.json(envelope({ connected: true, rpcSource: live.url, ...live.payload }, 'LIVE_LOCAL_DEVNET'));
-      return;
+      const peers = await fetchNodeJson<RustPeersResponse>(live.url, '/api/v1/peers');
+      if (peers) {
+        res.json(envelope({ connected: true, rpcSource: live.url, ...peers }, 'LIVE_LOCAL_DEVNET'));
+        return;
+      }
     }
     res.json(
       envelope(
@@ -760,33 +1029,47 @@ async function startServer() {
     );
   });
 
-  app.get('/api/v1/accounts/:address', (req: Request, res: Response) => {
+  app.get('/api/v1/accounts/:address', async (req: Request, res: Response) => {
     const address = String(req.params.address);
-    const txs = TRANSACTIONS.filter((t) => t.sender === address || t.recipient === address);
-    const valMatch = VALIDATORS.find((v) => v.address === address);
-    if (txs.length === 0 && !valMatch) {
-      res.status(404).json({ errorCode: 'ACCOUNT_NOT_FOUND', message: 'Adres simülasyon kayıtlarında bulunamadı.' });
+    const live = await fetchVerifiedLiveStatus();
+    if (!live) {
+      res.status(503).json({
+        ...envelope(null, 'DISCONNECTED'),
+        errorCode: 'RPC_DISCONNECTED',
+        message: 'Canlı Rust düğüm RPC bağlantısı yok; hesap sorgusu yapılamıyor.',
+      });
+      return;
+    }
+    const vals = await fetchNodeJson<RustValidatorEntry[]>(live.url, '/api/v1/validators');
+    const valMatch = Array.isArray(vals) ? vals.find((v) => v.address === address) : undefined;
+    if (!valMatch) {
+      res.status(404).json({
+        ...envelope(null, 'LIVE_LOCAL_DEVNET'),
+        errorCode: 'ACCOUNT_NOT_FOUND',
+        message: 'Adres canlı devnet doğrulayıcı kümesinde bulunamadı (bakiye RPC uç noktası henüz aktif değil).',
+      });
       return;
     }
     const account: SimulatedAccount = {
       address,
-      balanceBaseUnits: valMatch ? valMatch.votingPower * 100 : 18450 + txs.length * 120,
-      nonce: txs.filter((t) => t.sender === address).length,
-      roleLabel: valMatch ? `Validator · ${valMatch.label}` : 'Simulated Devnet Account',
-      transactionCount: txs.length,
-      transactions: txs,
+      balanceBaseUnits: 0,
+      nonce: 0,
+      roleLabel: `Canlı Devnet Doğrulayıcısı · ${valMatch.id} (Oy gücü: ${valMatch.voting_power})`,
+      transactionCount: 0,
+      transactions: [],
     };
-    res.json(envelope(account));
+    res.json(envelope(account, 'LIVE_LOCAL_DEVNET'));
   });
 
   app.get('/api/v1/devnet/nodes', async (_req: Request, res: Response) => {
     const statuses = await Promise.all(
       NODE_RPC_URLS.map(async (url, idx) => {
-        const st = await fetchNodeJson<RustNodeStatus>(url, '/status');
-        const rpcPort = Number(new URL(url).port || (26657 + idx * 10));
-        if (st) {
+        const rawSt = await fetchNodeJson<unknown>(url, '/status');
+        const rpcPort = parsePortFromUrl(url, 26657 + idx * 10);
+        if (isVerifiedRustNodeStatus(rawSt)) {
+          const st = rawSt;
           const halted = Boolean(st.halted);
-          const p2pPort = Number(st.p2p_listen_addr.split(':').pop() ?? 26656 + idx * 10);
+          const p2pPort = parsePortFromSocketAddr(st.p2p_listen_addr, 26656 + idx * 10);
           return {
             id: st.node_id,
             role: idx === 0 ? 'Bootstrap Validator (Live)' : 'Validator (Live)',
@@ -816,16 +1099,18 @@ async function startServer() {
         };
       })
     );
-    const anyOnline = statuses.some((n) => n.online);
-    res.json(envelope(statuses, anyOnline ? 'LIVE_LOCAL_DEVNET' : 'DISCONNECTED'));
+    const anyLive = statuses.some((n) => n.online || n.halted);
+    res.json(envelope(statuses, anyLive ? 'LIVE_LOCAL_DEVNET' : 'DISCONNECTED'));
   });
 
   app.get('/api/v1/metrics', async (_req: Request, res: Response) => {
-    const live = await fetchFirstReachable<RustNodeStatus>('/status');
+    const live = await fetchVerifiedLiveStatus();
     if (live) {
+      const blockTime = resolveTargetBlockTimeMs(live.payload);
       res.json(
         envelope(
           {
+            rustNodeConnected: true,
             chainHeight: live.payload.current_height,
             finalizedHeight: live.payload.finalized_height,
             connectedPeers: live.payload.connected_peers,
@@ -835,6 +1120,8 @@ async function startServer() {
             rejectedStaleMessages: live.payload.rejected_stale_messages,
             halted: Boolean(live.payload.halted),
             haltedReason: live.payload.halted_reason ?? null,
+            targetBlockTimeMs: blockTime.ms,
+            targetBlockTimeSource: blockTime.source,
             consensusMaturity: live.payload.consensus_status,
             rpcSource: live.url,
           },
@@ -843,27 +1130,133 @@ async function startServer() {
       );
       return;
     }
+    const blockTime = resolveTargetBlockTimeMs();
     res.json(
       envelope(
         {
-          chainHeight: TOP_HEIGHT,
-          finalizedHeight: TOP_HEIGHT - 1,
-          activeValidators: VALIDATORS.filter((v) => v.status === 'Active (Simulated)').length,
-          totalValidators: VALIDATORS.length,
-          simulatedBlocksStored: BLOCKS.length,
-          simulatedTransactionsStored: TRANSACTIONS.length,
-          targetBlockTimeMs: 2400,
+          rustNodeConnected: false,
+          chainHeight: 0,
+          finalizedHeight: 0,
+          connectedPeers: 0,
+          activeValidators: 0,
+          totalValidators: 0,
+          targetBlockTimeMs: blockTime.ms,
+          targetBlockTimeSource: blockTime.source,
           consensusMaturity: 'RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE',
         },
+        'DISCONNECTED'
+      )
+    );
+  });
+
+  app.get('/api/v1/search', async (req: Request, res: Response) => {
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    const live = await fetchVerifiedLiveStatus();
+    if (!live) {
+      res.json(envelope({ query: q, blocks: [], transactions: [], validators: [] }, 'DISCONNECTED'));
+      return;
+    }
+    if (!q) {
+      res.json(envelope({ query: q, blocks: [], transactions: [], validators: [] }, 'LIVE_LOCAL_DEVNET'));
+      return;
+    }
+    const [rawBlocks, rawVals] = await Promise.all([
+      fetchNodeJson<RustBlockSummary[]>(live.url, '/api/v1/blocks'),
+      fetchNodeJson<RustValidatorEntry[]>(live.url, '/api/v1/validators'),
+    ]);
+    const liveBlocks = Array.isArray(rawBlocks) ? rawBlocks.map(mapLiveRustBlock) : [];
+    const blocks = liveBlocks
+      .filter(
+        (b) =>
+          String(b.height) === q ||
+          b.hash.toLowerCase().includes(q) ||
+          b.proposerAddress.toLowerCase().includes(q)
+      )
+      .slice(0, 5);
+    const totalPower = Array.isArray(rawVals)
+      ? rawVals.reduce((acc, v) => acc + v.voting_power, 0) || 1
+      : 1;
+    const validators: SimulatedValidator[] = Array.isArray(rawVals)
+      ? rawVals
+          .filter(
+            (v) => v.id.toLowerCase().includes(q) || v.address.toLowerCase().includes(q)
+          )
+          .map(
+            (v): SimulatedValidator => ({
+              id: v.id,
+              label: v.is_self ? `${v.id} (Primary RPC)` : v.id,
+              address: v.address,
+              votingPower: v.voting_power,
+              sharePercent: Number(((v.voting_power / totalPower) * 100).toFixed(1)),
+              status: v.active ? 'Active (Live Devnet)' : 'Offline Test',
+              uptimePercent: null,
+              proposedBlocks: null,
+              regionLabel: 'Local OS Process (Noise XX)',
+              softwareVersion: 'kyrax-node 0.1.0 (devnet)',
+            })
+          )
+          .slice(0, 5)
+      : [];
+    res.json(
+      envelope({ query: q, blocks, transactions: [], validators }, 'LIVE_LOCAL_DEVNET')
+    );
+  });
+
+  // Dedicated, explicitly labeled simulation endpoints (/api/v1/simulation/*)
+  app.get('/api/v1/simulation/dataset', (_req: Request, res: Response) => {
+    const blockTime = resolveTargetBlockTimeMs();
+    const network: NetworkOverview = {
+      chainId: process.env.KYRAX_CHAIN_ID || 'kyrax-local-devnet-0',
+      phase: 'Phase 7 — Simülasyon Sandbox (Gerçek Zincir Değil)',
+      consensusStatus: 'RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE',
+      blockHeight: TOP_HEIGHT,
+      targetBlockTimeMs: blockTime.ms ?? 2400,
+      targetBlockTimeSource: blockTime.ms ? blockTime.source : 'simulation-fixture',
+      activeValidators: VALIDATORS.filter((v) => v.status === 'Active (Simulated)').length,
+      totalValidators: VALIDATORS.length,
+      networkHealthLabel: 'SIMULATED (Statik Eğitim/Test Verisi)',
+      networkMode: 'simulated-devnet',
+      connectionState: 'SIMULATED_NO_LIVE_NODE',
+      peerCountSimulated: 4,
+      pendingTransactions: 0,
+      finalizedHeight: TOP_HEIGHT - 1,
+      rustToolchainNote: 'Bu veri kümesi yalnızca arayüz simülasyonudur; canlı Rust node RPC bağlantısı değildir.',
+    };
+    res.json(
+      envelope(
+        { network, blocks: BLOCKS, transactions: TRANSACTIONS, validators: VALIDATORS },
         'SIMULATED'
       )
     );
   });
 
-  app.get('/api/v1/search', (req: Request, res: Response) => {
+  app.get('/api/v1/simulation/accounts/:address', (req: Request, res: Response) => {
+    const address = String(req.params.address);
+    const txs = TRANSACTIONS.filter((t) => t.sender === address || t.recipient === address);
+    const valMatch = VALIDATORS.find((v) => v.address === address);
+    if (txs.length === 0 && !valMatch) {
+      res.status(404).json({
+        ...envelope(null, 'SIMULATED'),
+        errorCode: 'ACCOUNT_NOT_FOUND',
+        message: 'Adres simülasyon kayıtlarında bulunamadı.',
+      });
+      return;
+    }
+    const account: SimulatedAccount = {
+      address,
+      balanceBaseUnits: valMatch ? valMatch.votingPower * 100 : 18450 + txs.length * 120,
+      nonce: txs.filter((t) => t.sender === address).length,
+      roleLabel: valMatch ? `Validator · ${valMatch.label}` : 'Simulated Devnet Account',
+      transactionCount: txs.length,
+      transactions: txs,
+    };
+    res.json(envelope(account, 'SIMULATED'));
+  });
+
+  app.get('/api/v1/simulation/search', (req: Request, res: Response) => {
     const q = String(req.query.q ?? '').trim().toLowerCase();
     if (!q) {
-      res.json(envelope({ query: q, blocks: [], transactions: [], validators: [] }));
+      res.json(envelope({ query: q, blocks: [], transactions: [], validators: [] }, 'SIMULATED'));
       return;
     }
     const blocks = BLOCKS.filter(
@@ -884,7 +1277,7 @@ async function startServer() {
         v.label.toLowerCase().includes(q) ||
         v.address.toLowerCase().includes(q)
     ).slice(0, 5);
-    res.json(envelope({ query: q, blocks, transactions, validators }));
+    res.json(envelope({ query: q, blocks, transactions, validators }, 'SIMULATED'));
   });
 
   app.post('/api/v1/consensus/simulate', (req: Request, res: Response) => {
@@ -898,7 +1291,7 @@ async function startServer() {
     }
     const totalValidators = Number(req.body?.totalValidators ?? 7);
     const result = runConsensusSimulation(rawScenario as ConsensusScenarioId, totalValidators);
-    res.json(envelope(result));
+    res.json(envelope(result, 'SIMULATED'));
   });
 
   app.use('/api', (_req: Request, res: Response) => {

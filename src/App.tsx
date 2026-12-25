@@ -64,7 +64,7 @@ export default function App() {
         fetch('/api/v1/validators'),
       ]);
       if (!netRes.ok || !blkRes.ok || !txRes.ok || !valRes.ok) {
-        throw new Error('Simülasyon API yanıtı alınamadı.');
+        throw new Error('Portal API yanıtı alınamadı.');
       }
       const netJson = (await netRes.json()) as ApiEnvelope<NetworkOverview>;
       const blkJson = (await blkRes.json()) as ApiEnvelope<SimulatedBlock[]>;
@@ -137,13 +137,13 @@ export default function App() {
         </nav>
 
         <div className="border-t border-[#1C3156] px-5 py-4 text-xs leading-relaxed text-[#94A3B8]">
-          <div className={`font-medium ${dataSource === 'LIVE_LOCAL_DEVNET' ? 'text-emerald-400' : 'text-[#67E8F9]'}`}>
-            {dataSource === 'LIVE_LOCAL_DEVNET' ? 'LIVE LOCAL DEVNET' : 'DISCONNECTED / SIMULATED'}
+          <div className={`font-medium ${dataSource === 'LIVE_LOCAL_DEVNET' ? 'text-emerald-400' : 'text-amber-300'}`}>
+            {dataSource === 'LIVE_LOCAL_DEVNET' ? 'LIVE LOCAL DEVNET' : 'DISCONNECTED'}
           </div>
           <div className="mt-1">
             {dataSource === 'LIVE_LOCAL_DEVNET'
               ? 'Yerel Rust düğümleri bağlı (RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE).'
-              : 'Canlı node RPC bulunamadı; simülasyon fallback gösteriliyor.'}
+              : 'Canlı node RPC bulunamadı; sahte zincir verisi sunulmuyor.'}
           </div>
         </div>
       </aside>
@@ -218,7 +218,7 @@ export default function App() {
             >
               {dataSource === 'LIVE_LOCAL_DEVNET'
                 ? 'LIVE LOCAL DEVNET · RPC Bağlı'
-                : 'DISCONNECTED · SIMULATED Fallback'}
+                : 'DISCONNECTED · Canlı Node Yok'}
             </span>
             <button
               type="button"
@@ -235,12 +235,13 @@ export default function App() {
         <main className="flex-1 px-4 py-6 md:px-8 md:py-8 max-w-[1440px] w-full mx-auto">
           {fetchError && (
             <div className="mb-6 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
-              Simülasyon API hatası: {fetchError}
+              API hatası: {fetchError}
             </div>
           )}
 
           {activeNav === 'overview' && (
             <OverviewView
+              dataSource={dataSource}
               network={network}
               blocks={blocks}
               transactions={transactions}
@@ -251,6 +252,7 @@ export default function App() {
 
           {activeNav === 'explorer' && (
             <ExplorerView
+              dataSource={dataSource}
               blocks={blocks}
               transactions={transactions}
               validators={validators}
@@ -275,7 +277,7 @@ export default function App() {
               KYRAX Layer 1 — RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE · Veri Modu:{' '}
               {dataSource === 'LIVE_LOCAL_DEVNET'
                 ? 'LIVE_LOCAL_DEVNET (Yerel 4-Node RPC)'
-                : 'DISCONNECTED / SIMULATED'}
+                : 'DISCONNECTED (Canlı RPC Yok)'}
             </span>
             <span>Yerel devnet profili · Mainnet değildir</span>
           </div>

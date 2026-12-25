@@ -198,6 +198,8 @@ pub struct NodeRpcStatus {
     pub halted: bool,
     #[serde(default)]
     pub halted_reason: Option<String>,
+    #[serde(default)]
+    pub target_block_time_ms: Option<u64>,
 }
 
 /// Persistent Curve25519 Noise static keypair stored with `0o600` permissions and SHA-256 checksum.
@@ -671,6 +673,7 @@ struct NodeRuntime {
     validator: ValidatorNode,
     model: Option<QuorumModel>,
     genesis_validators: Vec<GenesisValidator>,
+    genesis_target_block_time_ms: Option<u64>,
     hstate: HeightConsensusState,
     finalized_height: BlockHeight,
     finalized_blocks: BTreeMap<BlockHeight, FinalizedBlockRecord>,
@@ -772,6 +775,7 @@ impl NodeRuntime {
             latest_signed_vote: self.latest_own_signed_vote.clone(),
             halted: self.halted_reason.is_some(),
             halted_reason: self.halted_reason.clone(),
+            target_block_time_ms: self.genesis_target_block_time_ms,
         }
     }
 
@@ -1912,7 +1916,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         "Startup stage 1/5: node identities and storage initialized."
     );
 
-    let (model, genesis_validators) = match &cfg.genesis_file {
+    let (model, genesis_validators, genesis_target_block_time_ms) = match &cfg.genesis_file {
         Some(path) => {
             let genesis = GenesisConfig::load_from_file(path)?;
             if genesis.chain_id != cfg.chain_id.as_str() {
@@ -1923,9 +1927,10 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                 )));
             }
             let vals = genesis.validators.clone();
-            (Some(genesis.to_quorum_model()?), vals)
+            let block_time_ms = genesis.target_block_time_ms;
+            (Some(genesis.to_quorum_model()?), vals, Some(block_time_ms))
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), None),
     };
 
     let finalized_height = store
@@ -2103,6 +2108,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         validator,
         model,
         genesis_validators,
+        genesis_target_block_time_ms,
         hstate,
         finalized_height,
         finalized_blocks,
@@ -2663,6 +2669,7 @@ mod daemon_tests {
             validator,
             model,
             genesis_validators: Vec::new(),
+            genesis_target_block_time_ms: None,
             hstate: HeightConsensusState::new(chain_id, finalized_height + 1),
             finalized_height,
             finalized_blocks: BTreeMap::new(),

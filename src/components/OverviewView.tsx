@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { ArrowRight, Layers, Shield, Cpu, Terminal } from 'lucide-react';
-import type { NetworkOverview, SimulatedBlock, SimulatedTransaction } from '../types/kyrax';
+import type { DataSourceMode, NetworkOverview, SimulatedBlock, SimulatedTransaction } from '../types/kyrax';
 
 interface OverviewViewProps {
+  dataSource: DataSourceMode;
   network: NetworkOverview | null;
   blocks: SimulatedBlock[];
   transactions: SimulatedTransaction[];
@@ -13,6 +14,7 @@ interface OverviewViewProps {
 const HERO_IMAGE = '/src/assets/images/kyrax_network_architecture_1798118911330.jpg';
 
 export function OverviewView({
+  dataSource,
   network,
   blocks,
   transactions,
@@ -20,6 +22,7 @@ export function OverviewView({
   onSelectBlock,
 }: OverviewViewProps) {
   const [imgFailed, setImgFailed] = useState(false);
+  const isLive = dataSource === 'LIVE_LOCAL_DEVNET' && network?.connectionState === 'CONNECTED_LOCAL_DEVNET';
 
   return (
     <div className="space-y-8">
@@ -43,12 +46,10 @@ export function OverviewView({
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#67E8F9]">
               <span>Bağımsız Layer 1 Protokolü</span>
               <span aria-hidden="true" className="text-[#475569]">·</span>
-              <span>{network?.phase ?? 'Phase 3 — Core Engine (Prototype)'}</span>
+              <span>{network?.phase ?? 'Phase 7 — Security & Testnet Prep'}</span>
               <span aria-hidden="true" className="text-[#475569]">·</span>
               <span>
-                {network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
-                  ? 'LIVE LOCAL DEVNET RPC'
-                  : 'DISCONNECTED / SIMULATED'}
+                {isLive ? 'LIVE LOCAL DEVNET RPC' : 'DISCONNECTED · Canlı Node Yok'}
               </span>
             </div>
             <h1 className="text-3xl font-bold tracking-tight text-white md:text-4xl">
@@ -56,9 +57,9 @@ export function OverviewView({
             </h1>
             <p className="max-w-xl text-sm leading-relaxed text-[#CBD5E1] md:text-base">
               10 modüllü Rust çalışma alanı, deterministik yürütme, Noise XX P2P konsensüs motoru ve gerçek RPC izleme paneli.{' '}
-              {network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
+              {isLive
                 ? 'Şu anda çalışan yerel KYRAX Rust düğüm kümesinden canlı RPC verisi okunmaktadır.'
-                : 'Canlı Rust düğüm RPC bağlantısı bulunmadığından veriler DISCONNECTED / SIMULATED fallback modundadır.'}
+                : 'Canlı Rust düğüm RPC bağlantısı bulunmadığından zincir verisi sunulmamaktadır (DISCONNECTED); örnek simülasyon verileri yalnızca ayrı simülasyon uçlarında yer alır.'}
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
@@ -87,14 +88,10 @@ export function OverviewView({
             <div className="pt-2">Veri Kaynağı</div>
             <div
               className={`font-mono text-xs font-medium ${
-                network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
-                  ? 'text-emerald-400'
-                  : 'text-amber-300'
+                isLive ? 'text-emerald-400' : 'text-amber-300'
               }`}
             >
-              {network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
-                ? 'LIVE_LOCAL_DEVNET'
-                : 'DISCONNECTED (SIMULATED)'}
+              {isLive ? 'LIVE_LOCAL_DEVNET' : 'DISCONNECTED'}
             </div>
           </div>
         </div>
@@ -103,32 +100,32 @@ export function OverviewView({
       {/* Full-Width 4-Column Metric Strip */}
       <section className="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-[#1C3156] bg-[#1C3156] sm:grid-cols-2 lg:grid-cols-4">
         <MetricCell
-          label={
-            network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
-              ? 'Blok Yüksekliği (Canlı Devnet)'
-              : 'Blok Yüksekliği (Sim)'
+          label={isLive ? 'Blok Yüksekliği (Canlı Devnet)' : 'Blok Yüksekliği (RPC Yok)'}
+          value={isLive && network ? `#${network.blockHeight.toLocaleString('tr-TR')}` : '—'}
+          meta={
+            isLive && network
+              ? `Kesinleşen #${network.finalizedHeight.toLocaleString('tr-TR')}`
+              : 'DISCONNECTED · Canlı düğüm bağlı değil'
           }
-          value={network ? `#${network.blockHeight.toLocaleString('tr-TR')}` : '—'}
-          meta={`Kesinleşen #${network ? network.finalizedHeight.toLocaleString('tr-TR') : '—'}`}
         />
         <MetricCell
-          label={
-            network?.connectionState === 'CONNECTED_LOCAL_DEVNET'
-              ? 'Doğrulayıcı Kümesi (Canlı)'
-              : 'Doğrulayıcı Kümesi (Sim)'
-          }
-          value={network ? `${network.activeValidators} / ${network.totalValidators}` : '—'}
-          meta={`${network?.peerCountSimulated ?? 0} aktif P2P eş`}
+          label={isLive ? 'Doğrulayıcı Kümesi (Canlı)' : 'Doğrulayıcı Kümesi (RPC Yok)'}
+          value={isLive && network ? `${network.activeValidators} / ${network.totalValidators}` : '0 / 0'}
+          meta={isLive ? `${network?.peerCountSimulated ?? 0} aktif P2P eş` : '0 aktif P2P eş'}
         />
         <MetricCell
           label="Hedef Blok Süresi"
-          value={network ? `${(network.targetBlockTimeMs / 1000).toFixed(1)} sn` : '—'}
-          meta="Araştırma parametresi"
+          value={network?.targetBlockTimeMs != null ? `${(network.targetBlockTimeMs / 1000).toFixed(1)} sn` : '—'}
+          meta={
+            network?.targetBlockTimeSource
+              ? `Kaynak: ${network.targetBlockTimeSource}`
+              : 'Yapılandırma okunamadı'
+          }
         />
         <MetricCell
           label="Rust Workspace Modülü"
           value="10 Crate"
-          meta="Phase 1 Foundation · Birim test iskeletli"
+          meta="Phase 7 Hazırlık · E2E & BFT Devnet"
         />
       </section>
 
@@ -192,8 +189,14 @@ export function OverviewView({
         <div className="flex flex-col rounded-xl border border-[#1C3156] bg-[#0A1428] lg:col-span-7">
           <div className="flex items-center justify-between border-b border-[#1C3156] px-6 py-4">
             <div>
-              <h2 className="text-lg font-semibold text-white">Son Bloklar (Simülasyon)</h2>
-              <p className="text-xs text-[#94A3B8]">/api/v1/blocks · Canlı zincir değildir</p>
+              <h2 className="text-lg font-semibold text-white">
+                {isLive ? 'Son Kesinleşen Bloklar (Canlı Devnet)' : 'Son Bloklar (RPC Bağlı Değil)'}
+              </h2>
+              <p className="text-xs text-[#94A3B8]">
+                {isLive
+                  ? '/api/v1/blocks · Yerel Rust Devnet RPC'
+                  : '/api/v1/blocks · DISCONNECTED (Sahte blok gösterilmez)'}
+              </p>
             </div>
             <button
               type="button"
@@ -235,14 +238,20 @@ export function OverviewView({
                       {b.txCount}
                     </td>
                     <td className="px-6 py-3 text-right text-xs text-[#94A3B8] whitespace-nowrap">
-                      {b.finalityStatus.startsWith('Finalized') ? 'Kesinleşti (Sim)' : 'Ön Onay (Sim)'}
+                      {b.finalityStatus.startsWith('Finalized (Live')
+                        ? 'Kesinleşti (Live QC)'
+                        : b.finalityStatus.startsWith('Finalized')
+                        ? 'Kesinleşti (Sim)'
+                        : 'Ön Onay (Sim)'}
                     </td>
                   </tr>
                 ))}
                 {blocks.length === 0 && (
                   <tr>
                     <td colSpan={5} className="px-6 py-8 text-center text-xs text-[#94A3B8]">
-                      Simülasyon blokları yükleniyor…
+                      {isLive
+                        ? 'Canlı düğüm henüz kesinleşmiş blok üretmedi veya blok sorgusu boş döndü.'
+                        : 'DISCONNECTED: Canlı Rust düğüm RPC bağlantısı olmadığından blok listesi boştur. Örnek veri için Block Explorer içinden Simülasyon Örneğini yükleyin.'}
                     </td>
                   </tr>
                 )}
@@ -250,7 +259,9 @@ export function OverviewView({
             </table>
           </div>
           <div className="mt-auto border-t border-[#1C3156] px-6 py-3 text-xs text-[#94A3B8]">
-            Toplam {transactions.length} simüle işlem yüklü · Ayrıntılar için herhangi bir blok satırına tıklayın.
+            {isLive
+              ? `${transactions.length} işlem kaydı · Canlı blok ayrıntıları için herhangi bir satıra tıklayın.`
+              : 'DISCONNECTED modunda sahte blok veya işlem listelenmez · Simülasyon verileri yalnızca /api/v1/simulation/* altındadır.'}
           </div>
         </div>
       </section>

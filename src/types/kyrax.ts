@@ -14,7 +14,8 @@ export interface NetworkOverview {
   phase: string;
   consensusStatus: string;
   blockHeight: number;
-  targetBlockTimeMs: number;
+  targetBlockTimeMs: number | null;
+  targetBlockTimeSource?: string;
   activeValidators: number;
   totalValidators: number;
   networkHealthLabel: string;
@@ -31,11 +32,11 @@ export interface SimulatedBlock {
   round: number;
   hash: string;
   parentHash: string;
-  transactionsRoot: string;
-  stateRoot: string;
+  transactionsRoot: string | null;
+  stateRoot: string | null;
   proposerAddress: string;
   proposerLabel: string;
-  timestamp: string;
+  timestamp: string | null;
   txCount: number;
   finalityStatus: 'Finalized (Live Devnet)' | 'Finalized (Simulated)' | 'PreCommit (Simulated)';
   sizeBytes: number;
@@ -61,8 +62,8 @@ export interface SimulatedValidator {
   votingPower: number;
   sharePercent: number;
   status: 'Active (Live Devnet)' | 'Active (Simulated)' | 'Standby (Simulated)' | 'Offline Test';
-  uptimePercent: number;
-  proposedBlocks: number;
+  uptimePercent: number | null;
+  proposedBlocks: number | null;
   regionLabel: string;
   softwareVersion: string;
 }
