@@ -28,7 +28,7 @@ use kyrax_network::{
 };
 use kyrax_storage::{
     AtomicFileStorage, BatchOp, StorageBackend, StorageNamespace, CONSENSUS_HEADER_META_KEY,
-    CONSENSUS_HEIGHT_STATE_KEY, VALIDATOR_WATERMARK_KEY,
+    CONSENSUS_HEIGHT_STATE_KEY, GENESIS_IDENTITY_KEY, VALIDATOR_WATERMARK_KEY,
 };
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256, Round};
 use kyrax_validator::{SigningWatermark, ValidatorError, ValidatorNode};
@@ -413,6 +413,50 @@ fn serialize_verified_headers(
         .map(|((_, hash), header)| (*hash, header.clone()))
         .collect();
     bincode::serialize(&entries).map_err(|e| NodeError::StorageError(e.to_string()))
+}
+
+/// Pins a node's durable store to exactly one canonical genesis identity.
+fn ensure_genesis_identity(
+    store: &mut AtomicFileStorage,
+    genesis_hash: Option<&str>,
+) -> Result<(), NodeError> {
+    let stored = store
+        .get(StorageNamespace::Metadata, GENESIS_IDENTITY_KEY)
+        .map_err(|e| NodeError::StorageError(e.to_string()))?;
+
+    match (genesis_hash, stored) {
+        (Some(expected), Some(bytes)) => {
+            let actual = std::str::from_utf8(&bytes).map_err(|_| {
+                NodeError::StorageError("stored genesis identity is not valid UTF-8".into())
+            })?;
+            if actual != expected {
+                return Err(NodeError::InvalidGenesis(
+                    "genesis identity does not match the identity pinned in persistent storage"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
+        (Some(expected), None) => {
+            if !store.is_empty() {
+                return Err(NodeError::InvalidGenesis(
+                    "persistent storage has records but no genesis identity; refusing implicit migration"
+                        .into(),
+                ));
+            }
+            store
+                .apply_batch(vec![BatchOp::Put {
+                    namespace: StorageNamespace::Metadata,
+                    key: GENESIS_IDENTITY_KEY.to_vec(),
+                    value: expected.as_bytes().to_vec(),
+                }])
+                .map_err(|e| NodeError::StorageError(e.to_string()))
+        }
+        (None, Some(_)) => Err(NodeError::InvalidGenesis(
+            "persistent storage is pinned to a genesis, but no genesis file is configured".into(),
+        )),
+        (None, None) => Ok(()),
+    }
 }
 
 fn save_height_state_and_headers(
@@ -2184,6 +2228,9 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
             }
             None => (None, Vec::new(), None, None),
         };
+
+    // Pin or verify genesis identity before loading any persisted validator/consensus state.
+    ensure_genesis_identity(&mut store, genesis_hash.as_deref())?;
 
     let finalized_height = store
         .get_latest_height()
