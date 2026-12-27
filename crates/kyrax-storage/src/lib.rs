@@ -145,7 +145,7 @@ impl AtomicFileStorage {
         #[cfg(unix)]
         read_options.custom_flags(libc::O_NOFOLLOW);
 
-        let mut file = match read_options.open(&path) {
+        let file = match read_options.open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self {
@@ -394,7 +394,10 @@ mod tests {
         fs::write(&target, b"do-not-follow").unwrap();
         symlink(&target, &path).unwrap();
 
-        assert!(matches!(AtomicFileStorage::open(&path), Err(StorageError::Io(_))));
+        assert!(matches!(
+            AtomicFileStorage::open(&path),
+            Err(StorageError::Io(_))
+        ));
         assert_eq!(fs::read(&target).unwrap(), b"do-not-follow");
 
         fs::remove_file(&path).unwrap();
