@@ -140,17 +140,24 @@ impl AtomicFileStorage {
     /// Opens an existing snapshot file (failing closed on corruption) or creates an empty store.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
-        if !path.exists() {
-            return Ok(Self {
-                path,
-                entries: BTreeMap::new(),
-            });
-        }
+        let mut read_options = OpenOptions::new();
+        read_options.read(true);
+        #[cfg(unix)]
+        read_options.custom_flags(libc::O_NOFOLLOW);
+
+        let mut file = match read_options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    path,
+                    entries: BTreeMap::new(),
+                });
+            }
+            Err(error) => return Err(StorageError::Io(error.to_string())),
+        };
 
         let mut raw = Vec::new();
-        File::open(&path)
-            .map_err(|e| StorageError::Io(e.to_string()))?
-            .read_to_end(&mut raw)
+        file.read_to_end(&mut raw)
             .map_err(|e| StorageError::Io(e.to_string()))?;
 
         let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
@@ -191,15 +198,19 @@ impl AtomicFileStorage {
         );
         let tmp_path = parent.join(tmp_name);
 
+        let mut temp_created = false;
         let write_result = (|| -> Result<(), StorageError> {
             let mut opts = OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
+            opts.create_new(true).write(true);
             #[cfg(unix)]
-            opts.mode(0o600);
+            {
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
 
             let mut file = opts
                 .open(&tmp_path)
                 .map_err(|e| StorageError::Io(e.to_string()))?;
+            temp_created = true;
             #[cfg(unix)]
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|e| StorageError::Io(e.to_string()))?;
@@ -218,7 +229,9 @@ impl AtomicFileStorage {
             Ok(())
         })();
         if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
+            if temp_created {
+                let _ = fs::remove_file(&tmp_path);
+            }
             return Err(err);
         }
         let dir = File::open(parent).map_err(|e| StorageError::Io(e.to_string()))?;
@@ -364,6 +377,56 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_file_storage_rejects_snapshot_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let path = unique_temp_path("snapshot_symlink");
+        let target = unique_temp_path("snapshot_symlink_target");
+        fs::write(&target, b"do-not-follow").unwrap();
+        symlink(&target, &path).unwrap();
+
+        assert!(matches!(AtomicFileStorage::open(&path), Err(StorageError::Io(_))));
+        assert_eq!(fs::read(&target).unwrap(), b"do-not-follow");
+
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&target).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_file_storage_does_not_truncate_temp_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let path = unique_temp_path("temp_symlink");
+        let target = unique_temp_path("temp_symlink_target");
+        fs::write(&target, b"preserve-target").unwrap();
+        let temp_path = path.parent().unwrap().join(format!(
+            ".{}.tmp.{}",
+            path.file_name().unwrap().to_str().unwrap(),
+            std::process::id()
+        ));
+        symlink(&target, &temp_path).unwrap();
+
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        let result = store.apply_batch(vec![BatchOp::Put {
+            namespace: StorageNamespace::Metadata,
+            key: b"attack".to_vec(),
+            value: b"payload".to_vec(),
+        }]);
+
+        assert!(matches!(result, Err(StorageError::Io(_))));
+        assert_eq!(fs::read(&target).unwrap(), b"preserve-target");
+        assert!(fs::symlink_metadata(&temp_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        fs::remove_file(&temp_path).unwrap();
+        fs::remove_file(&target).unwrap();
     }
 
     #[test]
