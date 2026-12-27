@@ -389,8 +389,8 @@ impl GenesisConfig {
         normalized
             .validators
             .sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.id.cmp(&b.id)));
-        let bytes =
-            bincode::serialize(&normalized).map_err(|e| NodeError::InvalidGenesis(e.to_string()))?;
+        let bytes = bincode::serialize(&normalized)
+            .map_err(|e| NodeError::InvalidGenesis(e.to_string()))?;
         Ok(sha256_domain(b"KYRAX_GENESIS_V1", &bytes).to_string())
     }
 }
@@ -521,7 +521,10 @@ mod tests {
             v.address = format!("kyx1_{}", hex_part.to_ascii_uppercase());
         }
 
-        assert_eq!(g1.canonical_genesis_hash().unwrap(), g2.canonical_genesis_hash().unwrap());
+        assert_eq!(
+            g1.canonical_genesis_hash().unwrap(),
+            g2.canonical_genesis_hash().unwrap()
+        );
 
         let mut dup_case = g1;
         let hex_part = dup_case.validators[0]

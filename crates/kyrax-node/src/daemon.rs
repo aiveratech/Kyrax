@@ -273,7 +273,8 @@ pub fn load_or_create_p2p_identity(path: &Path) -> Result<P2pStaticIdentity, Nod
 fn verify_p2p_key_permissions(path: &Path) -> Result<(), NodeError> {
     #[cfg(unix)]
     {
-        let meta = fs::symlink_metadata(path).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
         if meta.file_type().is_symlink() {
             return Err(NodeError::RuntimeError(
                 "p2p_static.key path must not be a symlink".into(),
@@ -3461,7 +3462,10 @@ mod daemon_tests {
 
     #[test]
     fn p2p_key_atomic_write_leaves_no_temp_and_rejects_symlink() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("kyrax_p2p_sec_{nanos}"));
         let _ = fs::remove_dir_all(&dir);
         let key_path = dir.join(DEFAULT_P2P_KEY_FILE);

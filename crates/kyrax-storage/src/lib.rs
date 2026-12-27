@@ -116,10 +116,9 @@ impl StorageBackend for InMemoryStorage {
     }
 }
 
-fn decode_snapshot_entries(
-    payload: &[u8],
-    limit: u64,
-) -> Result<BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>>, StorageError> {
+type SnapshotEntries = BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>>;
+
+fn decode_snapshot_entries(payload: &[u8], limit: u64) -> Result<SnapshotEntries, StorageError> {
     if payload.len() as u64 > limit {
         return Err(StorageError::Corruption);
     }
@@ -134,7 +133,7 @@ fn decode_snapshot_entries(
 /// state recovery. Commits use write-to-temp, `sync_all()`, atomic rename, and SHA-256 verification.
 pub struct AtomicFileStorage {
     path: PathBuf,
-    entries: BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>>,
+    entries: SnapshotEntries,
 }
 
 impl AtomicFileStorage {
@@ -171,10 +170,7 @@ impl AtomicFileStorage {
         Ok(Self { path, entries })
     }
 
-    fn flush_atomic(
-        &self,
-        snapshot: &BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>>,
-    ) -> Result<(), StorageError> {
+    fn flush_atomic(&self, snapshot: &SnapshotEntries) -> Result<(), StorageError> {
         let payload = bincode::serialize(snapshot).map_err(|e| StorageError::Io(e.to_string()))?;
         let checksum = Sha256::digest(&payload);
 
@@ -396,7 +392,10 @@ mod tests {
         assert!(!tmp_path.exists());
 
         let oversized = vec![0u8; 32];
-        assert_eq!(decode_snapshot_entries(&oversized, 16), Err(StorageError::Corruption));
+        assert_eq!(
+            decode_snapshot_entries(&oversized, 16),
+            Err(StorageError::Corruption)
+        );
 
         let _ = fs::remove_file(&path);
     }
