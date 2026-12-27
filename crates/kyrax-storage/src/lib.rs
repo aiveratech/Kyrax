@@ -407,7 +407,11 @@ mod tests {
         let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: path_c is a valid NUL-terminated path and mkfifo does not retain it.
         let result = unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) };
-        assert_eq!(result, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            result, 0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
 
         assert!(matches!(
             AtomicFileStorage::open(&path),
