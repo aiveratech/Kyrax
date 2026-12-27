@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-    branches: [main, develop, security/p2-atomic-storage-hardening-clean]
+    branches: [main, develop, security/p2-atomic-storage-hardening-clean, security/p2-storage-special-file-guard]
 
 permissions:
   contents: read
