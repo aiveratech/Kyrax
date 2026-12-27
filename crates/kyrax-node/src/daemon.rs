@@ -2184,7 +2184,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         }
     }
 
-    let (store, validator) = bootstrap_node(&cfg, None)?;
+    let (mut store, validator) = bootstrap_node(&cfg, None)?;
     let data_dir = cfg.data_dir.as_ref().ok_or(NodeError::MissingDataDir)?;
     let p2p_identity = load_or_create_p2p_identity(&data_dir.join(DEFAULT_P2P_KEY_FILE))?;
     info!(
