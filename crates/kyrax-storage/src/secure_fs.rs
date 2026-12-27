@@ -253,6 +253,28 @@ mod tests {
     }
 
     #[test]
+    fn operations_remain_anchored_after_parent_path_is_replaced() {
+        let root = unique_dir("parent_swap");
+        let parent = root.join("parent");
+        let moved = root.join("moved");
+        let outside = root.join("outside");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let secure = SecureSnapshotPath::open(&parent.join("node.stg")).unwrap();
+        fs::rename(&parent, &moved).unwrap();
+        symlink(&outside, &parent).unwrap();
+
+        secure.replace_snapshot(b"anchored").unwrap();
+
+        assert_eq!(fs::read(moved.join("node.stg")).unwrap(), b"anchored");
+        assert!(!outside.join("node.stg").exists());
+
+        fs::remove_file(&parent).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn rejects_parent_directory_components() {
         let result = SecureSnapshotPath::open(Path::new("safe/../snapshot.stg"));
         assert!(result.is_err());
