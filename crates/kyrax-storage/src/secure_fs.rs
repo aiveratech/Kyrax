@@ -19,6 +19,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct SecureSnapshotPath {
     parent: OwnedFd,
     file_name: OsString,
+    // Keep the advisory lock's open file description alive for this storage owner's lifetime.
+    _lock: File,
 }
 
 impl SecureSnapshotPath {
@@ -98,9 +100,14 @@ impl SecureSnapshotPath {
             current = next;
         }
 
+        // Lock acquisition must precede every snapshot read. The descriptor remains
+        // owned by this object, and the stable lock inode is intentionally never unlinked.
+        let lock = acquire_snapshot_lock(current.as_raw_fd(), &file_name)?;
+
         Ok(Self {
             parent: current,
             file_name,
+            _lock: lock,
         })
     }
 
@@ -190,6 +197,41 @@ impl SecureSnapshotPath {
     }
 }
 
+fn acquire_snapshot_lock(parent_fd: i32, snapshot_name: &OsStr) -> io::Result<File> {
+    let lock_name = format!(".{}.lock", snapshot_name.to_string_lossy());
+    let lock_name = CString::new(lock_name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid lock file name"))?;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            lock_name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "storage lock path is not a regular file"));
+    }
+    use std::os::unix::fs::MetadataExt;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "storage lock file must be owned by the current user and have no group/other permissions"));
+    }
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "snapshot is already open by another storage writer"));
+        }
+        return Err(error);
+    }
+    Ok(file)
+}
+
 fn duplicate_fd(fd: i32) -> io::Result<i32> {
     let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duplicated < 0 {
@@ -236,6 +278,49 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("kyrax_secure_{label}_{nonce}"))
+    }
+
+    #[test]
+    fn exclusive_lock_rejects_second_open_and_releases_on_drop() {
+        let root = unique_dir("exclusive_lock");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let first = SecureSnapshotPath::open(&path).unwrap();
+        let error = SecureSnapshotPath::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        first.replace_snapshot(b"locked-state").unwrap();
+        drop(first);
+        let second = SecureSnapshotPath::open(&path).unwrap();
+        let mut bytes = Vec::new();
+        second.open_snapshot().unwrap().unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"locked-state");
+        drop(second);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_symlinked_lock_file() {
+        let root = unique_dir("lock_symlink");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let target = root.join("target");
+        fs::write(&target, b"unchanged").unwrap();
+        symlink(&target, root.join(".node.stg.lock")).unwrap();
+        assert!(SecureSnapshotPath::open(&path).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_fifo_lock_without_blocking() {
+        let root = unique_dir("lock_fifo");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let lock_path = root.join(".node.stg.lock");
+        let lock_c = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(lock_c.as_ptr(), 0o600) }, 0);
+        assert!(SecureSnapshotPath::open(&path).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
