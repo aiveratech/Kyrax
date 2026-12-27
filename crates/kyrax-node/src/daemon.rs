@@ -416,7 +416,7 @@ fn serialize_verified_headers(
 }
 
 /// Pins a node's durable store to exactly one canonical genesis identity.
-fn ensure_genesis_identity(
+pub(crate) fn ensure_genesis_identity(
     store: &mut AtomicFileStorage,
     genesis_hash: Option<&str>,
 ) -> Result<(), NodeError> {
@@ -2184,7 +2184,32 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         }
     }
 
-    let (mut store, validator) = bootstrap_node(&cfg, None)?;
+    // Parse and validate genesis before bootstrap can restore any persisted validator state.
+    let genesis_config = match &cfg.genesis_file {
+        Some(path) => {
+            let genesis = GenesisConfig::load_from_file(path)?;
+            if genesis.chain_id != cfg.chain_id.as_str() {
+                return Err(NodeError::InvalidGenesis(format!(
+                    "genesis chain_id '{}' does not match node chain_id '{}'",
+                    genesis.chain_id,
+                    cfg.chain_id.as_str()
+                )));
+            }
+            Some(genesis)
+        }
+        None => None,
+    };
+    let genesis_hash = genesis_config
+        .as_ref()
+        .map(GenesisConfig::canonical_genesis_hash)
+        .transpose()?;
+    let (mut store, validator) = crate::bootstrap_node_with_genesis_identity(
+        &cfg,
+        None,
+        None,
+        genesis_hash.as_deref(),
+        true,
+    )?;
     let data_dir = cfg.data_dir.as_ref().ok_or(NodeError::MissingDataDir)?;
     let p2p_identity = load_or_create_p2p_identity(&data_dir.join(DEFAULT_P2P_KEY_FILE))?;
     info!(
@@ -2198,19 +2223,10 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     );
 
     let (model, genesis_validators, genesis_target_block_time_ms, genesis_hash) =
-        match &cfg.genesis_file {
-            Some(path) => {
-                let genesis = GenesisConfig::load_from_file(path)?;
-                if genesis.chain_id != cfg.chain_id.as_str() {
-                    return Err(NodeError::InvalidGenesis(format!(
-                        "genesis chain_id '{}' does not match node chain_id '{}'",
-                        genesis.chain_id,
-                        cfg.chain_id.as_str()
-                    )));
-                }
+        match genesis_config {
+            Some(genesis) => {
                 let vals = genesis.validators.clone();
                 let block_time_ms = genesis.target_block_time_ms;
-                let hash_hex = genesis.canonical_genesis_hash()?;
                 if block_time_ms != cfg.block_interval_ms {
                     warn!(
                         node_id = %cfg.node_id,
@@ -2223,14 +2239,11 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                     Some(genesis.to_quorum_model()?),
                     vals,
                     Some(block_time_ms),
-                    Some(hash_hex),
+                    genesis_hash,
                 )
             }
             None => (None, Vec::new(), None, None),
         };
-
-    // Pin or verify genesis identity before loading any persisted validator/consensus state.
-    ensure_genesis_identity(&mut store, genesis_hash.as_deref())?;
 
     let finalized_height = store
         .get_latest_height()
