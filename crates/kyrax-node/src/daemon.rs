@@ -538,14 +538,6 @@ fn verify_canonical_header(
     ) == header.block_hash
 }
 
-fn save_finalized_block(
-    store: &mut dyn StorageBackend,
-    record: &FinalizedBlockRecord,
-    next_height_state: &HeightConsensusState,
-) -> Result<(), NodeError> {
-    save_finalized_block_with_watermark(store, record, next_height_state, None)
-}
-
 fn save_finalized_block_with_watermark(
     store: &mut dyn StorageBackend,
     record: &FinalizedBlockRecord,
@@ -583,7 +575,8 @@ fn save_finalized_block_with_watermark(
         },
     ];
     if let Some(wm) = watermark {
-        let wm_bytes = bincode::serialize(wm).map_err(|e| NodeError::StorageError(e.to_string()))?;
+        let wm_bytes =
+            bincode::serialize(wm).map_err(|e| NodeError::StorageError(e.to_string()))?;
         ops.push(BatchOp::Put {
             namespace: StorageNamespace::ValidatorState,
             key: VALIDATOR_WATERMARK_KEY.to_vec(),
@@ -2830,7 +2823,7 @@ mod daemon_tests {
             inner: InMemoryStorage::default(),
         };
 
-        assert!(save_finalized_block(&mut storage, &record, &next).is_err());
+        assert!(save_finalized_block_with_watermark(&mut storage, &record, &next, None).is_err());
         assert!(storage
             .get(StorageNamespace::Metadata, kyrax_storage::LATEST_HEIGHT_KEY)
             .unwrap()
@@ -2900,7 +2893,7 @@ mod daemon_tests {
         };
         let next = HeightConsensusState::new(chain_id.clone(), 2);
         let mut store = InMemoryStorage::default();
-        save_finalized_block(&mut store, &record, &next).unwrap();
+        save_finalized_block_with_watermark(&mut store, &record, &next, None).unwrap();
         assert!(load_finalized_blocks(&store, 1, &chain_id, Some(&model)).is_ok());
 
         store
@@ -3331,7 +3324,7 @@ mod daemon_tests {
                 },
             };
             let next = HeightConsensusState::new(chain_id.clone(), h + 1);
-            save_finalized_block(&mut store, &rec, &next).unwrap();
+            save_finalized_block_with_watermark(&mut store, &rec, &next, None).unwrap();
             prev = block_hash;
             records.push(rec);
         }
@@ -3351,7 +3344,7 @@ mod daemon_tests {
         // Missing record at height 1 rejected
         let mut missing_store = InMemoryStorage::default();
         let next = HeightConsensusState::new(chain_id.clone(), 3);
-        save_finalized_block(&mut missing_store, &records[1], &next).unwrap();
+        save_finalized_block_with_watermark(&mut missing_store, &records[1], &next, None).unwrap();
         assert!(matches!(
             load_finalized_blocks(&missing_store, 2, &chain_id, Some(&model)),
             Err(NodeError::StorageError(msg)) if msg.contains("missing finalized block record")
@@ -3361,7 +3354,7 @@ mod daemon_tests {
         let mut bad_rec = records[0].clone();
         bad_rec.header_round = bad_rec.round + 1;
         let mut bad_store = InMemoryStorage::default();
-        save_finalized_block(&mut bad_store, &bad_rec, &next).unwrap();
+        save_finalized_block_with_watermark(&mut bad_store, &bad_rec, &next, None).unwrap();
         assert!(load_finalized_blocks(&bad_store, 1, &chain_id, Some(&model)).is_err());
     }
 
@@ -3704,7 +3697,9 @@ mod daemon_tests {
     #[test]
     fn commit_quorum_never_persists_finalized_height_state_snapshot() {
         let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
-        let keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate()).collect();
+        let keys: Vec<KeyPair> = (0..4)
+            .map(|i| KeyPair::from_seed_bytes([i as u8; 32]))
+            .collect();
         let validators: Vec<ValidatorInfo> = keys
             .iter()
             .map(|kp| ValidatorInfo {
@@ -3719,7 +3714,7 @@ mod daemon_tests {
         let (mut runtime, dir) = build_test_runtime(
             "atomic_commit_snapshot",
             chain_id.clone(),
-            keys[0].clone(),
+            KeyPair::from_seed_bytes([0; 32]),
             Some(model.clone()),
             0,
         );
