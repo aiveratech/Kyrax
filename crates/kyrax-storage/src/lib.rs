@@ -29,7 +29,7 @@ mod secure_fs;
 use secure_fs::SecureSnapshotPath;
 use thiserror::Error;
 
-#[cfg(any(not(unix), test))]
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub const LATEST_HEIGHT_KEY: &[u8] = b"meta:latest_height";
