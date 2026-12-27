@@ -167,7 +167,7 @@ async function startPortal(envOverrides = {}) {
       NODE_ENV: 'production',
       PORT: String(port),
       KYRAX_PORTAL_API_TOKEN: '',
-      PORTAL_HOST: '127.0.0.1',
+      PORTAL_HOST: '',
       KYRAX_ALLOW_REMOTE_RPC: '0',
       KYRAX_NODE_RPCS: 'http://127.0.0.1:1',
       NO_PROXY: '127.0.0.1,127.0.0.2,localhost,::1',
@@ -764,7 +764,6 @@ test('Bearer token auth, CORS origin checks, and rate limiting protect /api/*', 
   });
   assert.equal(clientBAllowed.status, 200);
 });
-
 
 test('portal binds to loopback by default and requires a token for non-loopback binds', async (t) => {
   const localPortal = await startPortal();
