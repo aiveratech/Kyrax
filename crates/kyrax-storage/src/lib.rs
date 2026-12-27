@@ -156,12 +156,17 @@ impl AtomicFileStorage {
             Err(error) => return Err(StorageError::Io(error.to_string())),
         };
 
+        let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
+        let max_file_bytes = MAX_STORAGE_SNAPSHOT_BYTES + header_len as u64;
         let mut raw = Vec::new();
-        file.read_to_end(&mut raw)
+        file.take(max_file_bytes + 1)
+            .read_to_end(&mut raw)
             .map_err(|e| StorageError::Io(e.to_string()))?;
 
-        let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
-        if raw.len() < header_len || &raw[..FILE_MAGIC.len()] != FILE_MAGIC {
+        if raw.len() as u64 > max_file_bytes
+            || raw.len() < header_len
+            || &raw[..FILE_MAGIC.len()] != FILE_MAGIC
+        {
             return Err(StorageError::Corruption);
         }
 
