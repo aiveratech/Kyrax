@@ -324,6 +324,24 @@ mod tests {
     }
 
     #[test]
+    fn atomic_file_storage_reports_empty_only_before_first_record() {
+        let path = unique_temp_path("empty_check");
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        assert!(store.is_empty());
+
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: GENESIS_IDENTITY_KEY.to_vec(),
+                value: b"genesis-hash".to_vec(),
+            }])
+            .unwrap();
+        assert!(!store.is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn block_meta_roundtrip_stores_height_and_root() {
         let mut store = InMemoryStorage::default();
         store.put_block_meta(42, [0x9a; 32]).unwrap();
