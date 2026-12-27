@@ -190,8 +190,15 @@ impl AtomicFileStorage {
             read_options.read(true);
             match read_options.open(&path) {
                 Ok(file) => {
-                    if !file.metadata().map_err(|e| StorageError::Io(e.to_string()))?.file_type().is_file() {
-                        return Err(StorageError::Io("snapshot path is not a regular file".to_string()));
+                    if !file
+                        .metadata()
+                        .map_err(|e| StorageError::Io(e.to_string()))?
+                        .file_type()
+                        .is_file()
+                    {
+                        return Err(StorageError::Io(
+                            "snapshot path is not a regular file".to_string(),
+                        ));
                     }
                     Some(file)
                 }
@@ -245,7 +252,8 @@ impl AtomicFileStorage {
         let payload = bincode::serialize(snapshot).map_err(|e| StorageError::Io(e.to_string()))?;
         let checksum = Sha256::digest(&payload);
 
-        let mut snapshot_bytes = Vec::with_capacity(FILE_MAGIC.len() + CHECKSUM_LEN + payload.len());
+        let mut snapshot_bytes =
+            Vec::with_capacity(FILE_MAGIC.len() + CHECKSUM_LEN + payload.len());
         snapshot_bytes.extend_from_slice(FILE_MAGIC);
         snapshot_bytes.extend_from_slice(&checksum);
         snapshot_bytes.extend_from_slice(&payload);
@@ -270,18 +278,24 @@ impl AtomicFileStorage {
             let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp_name = format!(
                 ".{}.tmp.{}.{}",
-                self.path.file_name().and_then(|n| n.to_str()).unwrap_or("kyrax_store"),
+                self.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("kyrax_store"),
                 std::process::id(),
                 nonce
             );
             let tmp_path = parent.join(tmp_name);
             let mut file = create_temp_snapshot_file(&tmp_path)?;
-            file.write_all(&snapshot_bytes).map_err(|e| StorageError::Io(e.to_string()))?;
-            file.sync_all().map_err(|e| StorageError::Io(e.to_string()))?;
+            file.write_all(&snapshot_bytes)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| StorageError::Io(e.to_string()))?;
             drop(file);
             fs::rename(&tmp_path, &self.path).map_err(|e| StorageError::Io(e.to_string()))?;
             let dir = File::open(parent).map_err(|e| StorageError::Io(e.to_string()))?;
-            dir.sync_all().map_err(|e| StorageError::Io(e.to_string()))?;
+            dir.sync_all()
+                .map_err(|e| StorageError::Io(e.to_string()))?;
             Ok(())
         }
     }
