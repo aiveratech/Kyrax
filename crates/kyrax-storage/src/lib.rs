@@ -12,13 +12,24 @@ use bincode::Options;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(any(not(unix), test))]
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+#[cfg(not(unix))]
+use std::io::Write;
+use std::path::Path;
+#[cfg(any(not(unix), test))]
+use std::path::PathBuf;
+#[cfg(not(unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use thiserror::Error;
 
 #[cfg(unix)]
+mod secure_fs;
+#[cfg(unix)]
+use secure_fs::SecureSnapshotPath;
+use thiserror::Error;
+
+#[cfg(all(unix, test))]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub const LATEST_HEIGHT_KEY: &[u8] = b"meta:latest_height";
@@ -30,6 +41,7 @@ pub const CONSENSUS_HEADER_META_KEY: &[u8] = b"consensus:header_meta";
 const FILE_MAGIC: &[u8; 8] = b"KYXSTG01";
 const CHECKSUM_LEN: usize = 32;
 const MAX_STORAGE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(not(unix))]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Logical namespace separating block, transaction index, state, and metadata keys.
@@ -134,10 +146,14 @@ fn decode_snapshot_entries(payload: &[u8], limit: u64) -> Result<SnapshotEntries
 /// Crash-safe, fail-closed single-file KV store for local devnet watermark and consensus
 /// state recovery. Commits use write-to-temp, `sync_all()`, atomic rename, and SHA-256 verification.
 pub struct AtomicFileStorage {
+    #[cfg(not(unix))]
     path: PathBuf,
     entries: SnapshotEntries,
+    #[cfg(unix)]
+    secure_path: SecureSnapshotPath,
 }
 
+#[cfg(any(not(unix), test))]
 fn create_temp_snapshot_file(path: &Path) -> Result<File, StorageError> {
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
@@ -158,32 +174,48 @@ impl AtomicFileStorage {
     /// Opens an existing snapshot file (failing closed on corruption) or creates an empty store.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
-        let mut read_options = OpenOptions::new();
-        read_options.read(true);
         #[cfg(unix)]
-        read_options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-
-        let file = match read_options.open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    path,
-                    entries: BTreeMap::new(),
-                });
-            }
-            Err(error) => return Err(StorageError::Io(error.to_string())),
+        let (file, secure_path) = {
+            let secure = SecureSnapshotPath::open(&path)
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            let file = secure
+                .open_snapshot()
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            (file, secure)
         };
 
-        // Reject FIFOs, sockets, devices, and directories before attempting to read.
-        // O_NONBLOCK above prevents a FIFO open from waiting for a writer on Unix.
-        let metadata = file
-            .metadata()
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        if !metadata.file_type().is_file() {
-            return Err(StorageError::Io(
-                "snapshot path is not a regular file".to_string(),
-            ));
-        }
+        #[cfg(not(unix))]
+        let file = {
+            let mut read_options = OpenOptions::new();
+            read_options.read(true);
+            match read_options.open(&path) {
+                Ok(file) => {
+                    if !file
+                        .metadata()
+                        .map_err(|e| StorageError::Io(e.to_string()))?
+                        .file_type()
+                        .is_file()
+                    {
+                        return Err(StorageError::Io(
+                            "snapshot path is not a regular file".to_string(),
+                        ));
+                    }
+                    Some(file)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(StorageError::Io(error.to_string())),
+            }
+        };
+
+        let Some(file) = file else {
+            return Ok(Self {
+                #[cfg(not(unix))]
+                path,
+                entries: BTreeMap::new(),
+                #[cfg(unix)]
+                secure_path,
+            });
+        };
 
         let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
         let max_file_bytes = MAX_STORAGE_SNAPSHOT_BYTES + header_len as u64;
@@ -208,55 +240,65 @@ impl AtomicFileStorage {
 
         let entries = decode_snapshot_entries(payload, MAX_STORAGE_SNAPSHOT_BYTES)?;
 
-        Ok(Self { path, entries })
+        Ok(Self {
+            #[cfg(not(unix))]
+            path,
+            entries,
+            #[cfg(unix)]
+            secure_path,
+        })
     }
 
     fn flush_atomic(&self, snapshot: &SnapshotEntries) -> Result<(), StorageError> {
         let payload = bincode::serialize(snapshot).map_err(|e| StorageError::Io(e.to_string()))?;
         let checksum = Sha256::digest(&payload);
 
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut snapshot_bytes =
+            Vec::with_capacity(FILE_MAGIC.len() + CHECKSUM_LEN + payload.len());
+        snapshot_bytes.extend_from_slice(FILE_MAGIC);
+        snapshot_bytes.extend_from_slice(&checksum);
+        snapshot_bytes.extend_from_slice(&payload);
 
-        let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            self.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("kyrax_store"),
-            std::process::id(),
-            nonce
-        );
-        let tmp_path = parent.join(tmp_name);
+        #[cfg(unix)]
+        {
+            self.secure_path
+                .replace_snapshot(&snapshot_bytes)
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            Ok(())
+        }
 
-        let write_result = (|| -> Result<(), StorageError> {
+        #[cfg(not(unix))]
+        {
+            let parent = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
+
+            let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(
+                ".{}.tmp.{}.{}",
+                self.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("kyrax_store"),
+                std::process::id(),
+                nonce
+            );
+            let tmp_path = parent.join(tmp_name);
             let mut file = create_temp_snapshot_file(&tmp_path)?;
-
-            file.write_all(FILE_MAGIC)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            file.write_all(&checksum)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            file.write_all(&payload)
+            file.write_all(&snapshot_bytes)
                 .map_err(|e| StorageError::Io(e.to_string()))?;
             file.sync_all()
                 .map_err(|e| StorageError::Io(e.to_string()))?;
             drop(file);
-
             fs::rename(&tmp_path, &self.path).map_err(|e| StorageError::Io(e.to_string()))?;
+            let dir = File::open(parent).map_err(|e| StorageError::Io(e.to_string()))?;
+            dir.sync_all()
+                .map_err(|e| StorageError::Io(e.to_string()))?;
             Ok(())
-        })();
-        // Avoid pathname cleanup: the path could be replaced after file creation.
-        // A monotonic suffix keeps a failed attempt from blocking the next retry.
-        write_result?;
-        let dir = File::open(parent).map_err(|e| StorageError::Io(e.to_string()))?;
-        dir.sync_all()
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        Ok(())
+        }
     }
 }
 
