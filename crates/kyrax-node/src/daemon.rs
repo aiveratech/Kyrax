@@ -1179,6 +1179,29 @@ impl NodeRuntime {
         self.future_buf.prune_below(height, new_round);
     }
 
+    fn warn_if_conflicting_proposal(
+        &self,
+        height: BlockHeight,
+        round: Round,
+        incoming_hash: Hash256,
+        scope: &str,
+    ) {
+        let Some((existing, _)) = self.active_proposals.get(&(height, round)) else {
+            return;
+        };
+        if existing.proposal.block_hash != incoming_hash {
+            warn!(
+                node_id = %self.config.node_id,
+                height,
+                round,
+                scope,
+                existing_hash = %existing.proposal.block_hash,
+                incoming_hash = %incoming_hash,
+                "Conflicting block proposal observed for (height, round)."
+            );
+        }
+    }
+
     fn try_emit_new_view(&mut self, height: BlockHeight, new_round: Round, model: &QuorumModel) {
         if self.halted_reason.is_some() || self.sent_new_views.contains(&(height, new_round)) {
             return;
@@ -1581,29 +1604,20 @@ impl NodeRuntime {
                     return;
                 }
                 if h == self.hstate.height && r == self.hstate.current_round {
-                    if let Some(locked) = self.hstate.locked_hash {
-                        if prop.proposal.block_hash != locked {
-                            self.rejected_invalid_messages += 1;
-                            return;
-                        }
+                    if self
+                        .hstate
+                        .locked_hash
+                        .is_some_and(|locked| prop.proposal.block_hash != locked)
+                    {
+                        self.rejected_invalid_messages += 1;
+                        return;
                     }
                     let bh = prop.proposal.block_hash;
                     let is_new = self
                         .verified_headers
                         .insert((h, bh), header.clone())
                         .is_none();
-                    if let Some((existing, _)) = self.active_proposals.get(&(h, r)) {
-                        if existing.proposal.block_hash != bh {
-                            warn!(
-                                node_id = %self.config.node_id,
-                                height = h,
-                                round = r,
-                                existing_hash = %existing.proposal.block_hash,
-                                incoming_hash = %bh,
-                                "Conflicting block proposal observed for active (height, round)."
-                            );
-                        }
-                    }
+                    self.warn_if_conflicting_proposal(h, r, bh, "active");
                     self.active_proposals.insert((h, r), (prop, header));
                     if is_new && self.signed_phases.contains(&(h, r, VotePhase::Prepare)) {
                         if let Err(err) = save_height_state_and_headers(
@@ -1625,18 +1639,7 @@ impl NodeRuntime {
                     && self.verified_headers.len() < MAX_FUTURE_HEADERS
                 {
                     let bh = prop.proposal.block_hash;
-                    if let Some((existing, _)) = self.active_proposals.get(&(h, r)) {
-                        if existing.proposal.block_hash != bh {
-                            warn!(
-                                node_id = %self.config.node_id,
-                                height = h,
-                                round = r,
-                                existing_hash = %existing.proposal.block_hash,
-                                incoming_hash = %bh,
-                                "Conflicting future block proposal observed for (height, round)."
-                            );
-                        }
-                    }
+                    self.warn_if_conflicting_proposal(h, r, bh, "future");
                     self.verified_headers.insert((h, bh), header.clone());
                     self.active_proposals.insert((h, r), (prop, header));
                 }
@@ -3428,6 +3431,55 @@ mod daemon_tests {
         assert_eq!(runtime.known_addrs.len(), MAX_KNOWN_PEER_ADDRS);
         assert!(!runtime.known_addrs.contains("[::]:26656"));
         assert!(!runtime.known_addrs.contains("bad/path:26656"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_round_state_clears_stale_view_change_slots_for_round_65_plus() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let (mut runtime, dir) =
+            build_test_runtime("prune_vc_slots", chain_id, KeyPair::generate(), None, 0);
+
+        let limit = MAX_VIEW_CHANGE_SLOTS as Round;
+        for r in 1..=limit {
+            runtime.view_change_pool.insert((1, r), BTreeMap::new());
+            runtime.sent_view_changes.insert((1, r));
+            runtime.sent_new_views.insert((1, r));
+        }
+        assert_eq!(runtime.view_change_pool.len(), MAX_VIEW_CHANGE_SLOTS);
+
+        runtime.prune_round_state_at_height(1, limit);
+        assert!(runtime.view_change_pool.is_empty());
+        assert_eq!(runtime.sent_view_changes.len(), 1);
+        assert!(runtime.sent_view_changes.contains(&(1, limit)));
+        assert_eq!(runtime.sent_new_views.len(), 1);
+        assert!(runtime.sent_new_views.contains(&(1, limit)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2p_key_atomic_write_leaves_no_temp_and_rejects_symlink() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("kyrax_p2p_sec_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        let key_path = dir.join(DEFAULT_P2P_KEY_FILE);
+
+        let identity = load_or_create_p2p_identity(&key_path).unwrap();
+        assert!(!identity.peer_id.0.is_empty());
+
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp"), "unexpected temp file left: {name}");
+        }
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("p2p_link.key");
+            std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
+            assert!(verify_p2p_key_permissions(&link_path).is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

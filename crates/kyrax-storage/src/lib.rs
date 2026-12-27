@@ -116,6 +116,20 @@ impl StorageBackend for InMemoryStorage {
     }
 }
 
+fn decode_snapshot_entries(
+    payload: &[u8],
+    limit: u64,
+) -> Result<BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>>, StorageError> {
+    if payload.len() as u64 > limit {
+        return Err(StorageError::Corruption);
+    }
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(limit)
+        .deserialize(payload)
+        .map_err(|_| StorageError::Corruption)
+}
+
 /// Crash-safe, fail-closed single-file KV store for local devnet watermark and consensus
 /// state recovery. Commits use write-to-temp, `sync_all()`, atomic rename, and SHA-256 verification.
 pub struct AtomicFileStorage {
@@ -152,16 +166,7 @@ impl AtomicFileStorage {
             return Err(StorageError::Corruption);
         }
 
-        if payload.len() as u64 > MAX_STORAGE_SNAPSHOT_BYTES {
-            return Err(StorageError::Corruption);
-        }
-
-        let entries: BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>> =
-            bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .with_limit(MAX_STORAGE_SNAPSHOT_BYTES)
-                .deserialize(payload)
-                .map_err(|_| StorageError::Corruption)?;
+        let entries = decode_snapshot_entries(payload, MAX_STORAGE_SNAPSHOT_BYTES)?;
 
         Ok(Self { path, entries })
     }
@@ -361,6 +366,37 @@ mod tests {
             AtomicFileStorage::open(&path).err(),
             Some(StorageError::Corruption)
         );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn atomic_file_storage_enforces_0o600_and_decode_limit() {
+        let path = unique_temp_path("atomic_perm_limit");
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            }])
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let tmp_path = path.parent().unwrap().join(format!(
+            ".{}.tmp.{}",
+            path.file_name().unwrap().to_str().unwrap(),
+            std::process::id()
+        ));
+        assert!(!tmp_path.exists());
+
+        let oversized = vec![0u8; 32];
+        assert_eq!(decode_snapshot_entries(&oversized, 16), Err(StorageError::Corruption));
 
         let _ = fs::remove_file(&path);
     }

@@ -94,18 +94,17 @@ impl SigningWatermark {
             .get(StorageNamespace::ValidatorState, VALIDATOR_WATERMARK_KEY)
             .map_err(|e| ValidatorError::PersistenceError(e.to_string()))?
         {
-            Some(bytes) => {
-                const MAX_WATERMARK_BYTES: u64 = 4096;
-                bincode::DefaultOptions::new()
-                    .with_fixint_encoding()
-                    .with_limit(MAX_WATERMARK_BYTES)
-                    .deserialize(&bytes)
-                    .map_err(|e| ValidatorError::PersistenceError(e.to_string()))
-            }
+            Some(bytes) => bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .with_limit(MAX_WATERMARK_BYTES)
+                .deserialize(&bytes)
+                .map_err(|e| ValidatorError::PersistenceError(e.to_string())),
             None => Ok(Self::default()),
         }
     }
 }
+
+const MAX_WATERMARK_BYTES: u64 = 4096;
 
 /// Local validator signing shell bound to a `ChainId`, pluggable `KeyManager`,
 /// and durable `SigningWatermark`.
@@ -406,7 +405,7 @@ pub enum ValidatorError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kyrax_storage::{AtomicFileStorage, StorageError};
+    use kyrax_storage::{AtomicFileStorage, InMemoryStorage, StorageError};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -538,5 +537,22 @@ mod tests {
             .err();
         assert!(matches!(err, Some(ValidatorError::PersistenceError(_))));
         assert_eq!(node.watermark(), SigningWatermark::default());
+    }
+
+    #[test]
+    fn watermark_deserialization_rejects_oversized_blob() {
+        let mut store = InMemoryStorage::default();
+        let oversized = vec![0u8; MAX_WATERMARK_BYTES as usize + 1];
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::ValidatorState,
+                key: VALIDATOR_WATERMARK_KEY.to_vec(),
+                value: oversized,
+            }])
+            .unwrap();
+        assert!(matches!(
+            SigningWatermark::load_from_store(&store),
+            Err(ValidatorError::PersistenceError(_))
+        ));
     }
 }

@@ -510,4 +510,26 @@ mod tests {
         assert!(!is_valid_peer_addr("bad/path:26656"));
         assert!(!is_valid_peer_addr(""));
     }
+
+    #[test]
+    fn canonical_genesis_hash_ignores_order_and_hex_case() {
+        let g1 = sample_genesis(4);
+        let mut g2 = g1.clone();
+        g2.validators.reverse();
+        for v in &mut g2.validators {
+            let hex_part = v.address.strip_prefix("kyx1_").unwrap();
+            v.address = format!("kyx1_{}", hex_part.to_ascii_uppercase());
+        }
+
+        assert_eq!(g1.canonical_genesis_hash().unwrap(), g2.canonical_genesis_hash().unwrap());
+
+        let mut dup_case = g1;
+        let hex_part = dup_case.validators[0]
+            .address
+            .strip_prefix("kyx1_")
+            .unwrap()
+            .to_ascii_uppercase();
+        dup_case.validators[1].address = format!("kyx1_{hex_part}");
+        assert!(dup_case.validate().is_err());
+    }
 }

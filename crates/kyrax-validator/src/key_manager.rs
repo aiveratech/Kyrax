@@ -410,4 +410,19 @@ mod tests {
         .err();
         assert_eq!(err, Some(ValidatorError::HsmNotConfigured));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_key_manager_rejects_symlink_on_unix() {
+        let dir = unique_dir("symlink_reject");
+        let _ = fs::remove_dir_all(&dir);
+        let key_path = dir.join("validator.key");
+        let link_path = dir.join("validator_link.key");
+
+        let _ = FileKeyManager::load_or_create(&key_path).unwrap();
+        std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
+        assert!(FileKeyManager::load(&link_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

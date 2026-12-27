@@ -16,6 +16,7 @@ export interface NetworkOverview {
   blockHeight: number;
   targetBlockTimeMs: number | null;
   targetBlockTimeSource?: string;
+  genesisHash?: string | null;
   activeValidators: number;
   totalValidators: number;
   networkHealthLabel: string;

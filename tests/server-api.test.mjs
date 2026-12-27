@@ -442,6 +442,10 @@ test('Verified LIVE_LOCAL_DEVNET keeps unavailable fields null, handles disconne
   assert.equal(net.data.activeValidators, 2);
   assert.equal(net.data.targetBlockTimeMs, 1500);
   assert.equal(net.data.targetBlockTimeSource, 'live-node-rpc');
+  assert.equal(
+    net.data.genesisHash,
+    'abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234'
+  );
 
   const blks = await (await fetch(`${portal.baseUrl}/api/v1/blocks`)).json();
   assert.equal(blks.dataSource, 'LIVE_LOCAL_DEVNET');

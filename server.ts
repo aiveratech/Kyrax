@@ -116,6 +116,7 @@ interface RustNodeStatus {
   halted?: boolean;
   halted_reason?: string | null;
   target_block_time_ms?: number | null;
+  genesis_hash?: string | null;
 }
 
 interface RustBlockSummary {
@@ -858,6 +859,10 @@ async function startServer() {
         blockHeight: live.payload.current_height,
         targetBlockTimeMs: blockTime.ms,
         targetBlockTimeSource: blockTime.source,
+        genesisHash:
+          typeof live.payload.genesis_hash === 'string' && live.payload.genesis_hash.trim()
+            ? live.payload.genesis_hash.trim()
+            : null,
         activeValidators: activeVals,
         totalValidators: totalVals,
         networkHealthLabel: live.payload.halted
@@ -884,6 +889,7 @@ async function startServer() {
       blockHeight: 0,
       targetBlockTimeMs: blockTime.ms,
       targetBlockTimeSource: blockTime.source,
+      genesisHash: null,
       activeValidators: 0,
       totalValidators: 0,
       networkHealthLabel: 'DISCONNECTED (Canlı Rust Node RPC bulunamadı)',
@@ -1116,6 +1122,10 @@ async function startServer() {
             haltedReason: st.halted_reason ?? null,
             status: halted ? 'Halted (Safety Stop)' : 'Online (Live Node)',
             latestHash: st.latest_finalized_hash,
+            genesisHash:
+              typeof st.genesis_hash === 'string' && st.genesis_hash.trim()
+                ? st.genesis_hash.trim()
+                : null,
           };
         }
         return {
@@ -1130,6 +1140,7 @@ async function startServer() {
           haltedReason: null,
           status: 'Disconnected',
           latestHash: null,
+          genesisHash: null,
         };
       })
     );
