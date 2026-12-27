@@ -602,6 +602,21 @@ impl HeightConsensusState {
             .locked_hash
             .is_some_and(|locked| vote.block_hash != locked)
         {
+            // Capture verifiable equivocation evidence if this voter already voted differently
+            // for the same (height, round, phase) before rejecting on the active lock.
+            let key = (vote.phase, vote.voter);
+            if model.active_power_of(&vote.voter) > 0 {
+                if let Some(existing) = self.round_state.votes.get(&key) {
+                    if QuorumModel::detect_equivocation(&existing.vote, vote) {
+                        let entry = self.round_state.evidence.entry(key);
+                        entry.or_insert_with(|| EquivocationEvidence {
+                            first_vote: existing.clone(),
+                            conflicting_vote: signed_vote,
+                        });
+                        return Err(ConsensusError::EquivocationDetected);
+                    }
+                }
+            }
             return Err(ConsensusError::LockedBlockViolation);
         }
 
@@ -1433,6 +1448,37 @@ mod tests {
             digests.len(),
             4,
             "every consensus envelope type must produce a distinct domain-separated digest"
+        );
+    }
+
+    #[test]
+    fn height_state_records_equivocation_after_lock_and_excludes_voter() {
+        let chain_id = test_chain_id();
+        let (model, keys) = sample_validators_and_keys(4);
+        let mut hstate = HeightConsensusState::new(chain_id.clone(), 500);
+        let block_a = Hash256::from_bytes([0xaa; 32]);
+        let block_b = Hash256::from_bytes([0xbb; 32]);
+
+        for kp in &keys[0..3] {
+            let vote = signed_vote(&chain_id, 500, 0, VotePhase::Prepare, block_a, kp);
+            hstate.record_vote(&model, vote).unwrap();
+        }
+        assert_eq!(hstate.locked_hash, Some(block_a));
+
+        // Conflicting vote from a validator who already voted for block_a MUST record evidence
+        let conflict = signed_vote(&chain_id, 500, 0, VotePhase::Prepare, block_b, &keys[0]);
+        assert_eq!(
+            hstate.record_vote(&model, conflict).unwrap_err(),
+            ConsensusError::EquivocationDetected
+        );
+        assert_eq!(hstate.round_state.evidence_count(), 1);
+        assert!(hstate.round_state.evidence()[0].verify(&chain_id).is_ok());
+        assert_eq!(
+            hstate
+                .round_state
+                .vote_power_for(&model, VotePhase::Prepare, block_a)
+                .unwrap(),
+            2
         );
     }
 }

@@ -304,6 +304,19 @@ impl NoiseTcpReader {
             .map_err(|_| NetworkError::Serialization("invalid encrypted length header".into()))?;
         let total_len = decode_frame_header(header, self.config.rate_limit.max_payload_bytes)?;
 
+        if let Some(limiter) = rate_limiter {
+            let rate_res = {
+                let mut guard = limiter
+                    .lock()
+                    .map_err(|_| NetworkError::Io("rate limiter lock poisoned".into()))?;
+                guard.check_message(&self.peer_id, current_unix_sec())
+            };
+            if let Err(err) = rate_res {
+                self.discard_chunks(total_len).await?;
+                return Err(err);
+            }
+        }
+
         let mut plaintext = Vec::with_capacity(total_len);
         while plaintext.len() < total_len {
             let chunk = self.recv_encrypted_chunk().await?;
@@ -315,14 +328,22 @@ impl NoiseTcpReader {
             plaintext.extend_from_slice(&chunk);
         }
 
-        if let Some(limiter) = rate_limiter {
-            let mut guard = limiter
-                .lock()
-                .map_err(|_| NetworkError::Io("rate limiter lock poisoned".into()))?;
-            guard.check_message(&self.peer_id, current_unix_sec())?;
-        }
         self.replay_cache.check_and_record(&plaintext)?;
         deserialize_message(&plaintext, self.config.rate_limit.max_payload_bytes)
+    }
+
+    async fn discard_chunks(&mut self, total_len: usize) -> Result<(), NetworkError> {
+        let mut discarded = 0usize;
+        while discarded < total_len {
+            let chunk = self.recv_encrypted_chunk().await?;
+            if chunk.is_empty() || discarded + chunk.len() > total_len {
+                return Err(NetworkError::Serialization(
+                    "malformed chunked payload length".into(),
+                ));
+            }
+            discarded += chunk.len();
+        }
+        Ok(())
     }
 
     async fn recv_encrypted_chunk(&mut self) -> Result<Vec<u8>, NetworkError> {
@@ -453,7 +474,7 @@ impl NoiseTcpConnection {
         Ok(())
     }
 
-    /// Receives, decrypts, replay-checks, rate-limits, and deserializes a `NetworkMessage`.
+    /// Receives, decrypts, rate-limits, replay-checks, and deserializes a `NetworkMessage`.
     pub async fn recv_message(
         &mut self,
         rate_limiter: Option<&mut PeerRateLimiter>,
@@ -463,6 +484,13 @@ impl NoiseTcpConnection {
             .try_into()
             .map_err(|_| NetworkError::Serialization("invalid encrypted length header".into()))?;
         let total_len = decode_frame_header(header, self.config.rate_limit.max_payload_bytes)?;
+
+        if let Some(limiter) = rate_limiter {
+            if let Err(err) = limiter.check_message(&self.peer_id, current_unix_sec()) {
+                self.discard_chunks(total_len).await?;
+                return Err(err);
+            }
+        }
 
         let mut plaintext = Vec::with_capacity(total_len);
         while plaintext.len() < total_len {
@@ -475,11 +503,22 @@ impl NoiseTcpConnection {
             plaintext.extend_from_slice(&chunk);
         }
 
-        if let Some(limiter) = rate_limiter {
-            limiter.check_message(&self.peer_id, current_unix_sec())?;
-        }
         self.replay_cache.check_and_record(&plaintext)?;
         deserialize_message(&plaintext, self.config.rate_limit.max_payload_bytes)
+    }
+
+    async fn discard_chunks(&mut self, total_len: usize) -> Result<(), NetworkError> {
+        let mut discarded = 0usize;
+        while discarded < total_len {
+            let chunk = self.recv_encrypted_chunk().await?;
+            if chunk.is_empty() || discarded + chunk.len() > total_len {
+                return Err(NetworkError::Serialization(
+                    "malformed chunked payload length".into(),
+                ));
+            }
+            discarded += chunk.len();
+        }
+        Ok(())
     }
 
     async fn send_encrypted_chunk(&mut self, chunk: &[u8]) -> Result<(), NetworkError> {
@@ -583,62 +622,83 @@ impl NoiseTcpListener {
             .map_err(|e| NetworkError::Io(e.to_string()))
     }
 
-    /// Accepts one inbound TCP connection and executes Noise XX responder handshake + app handshake.
-    pub async fn accept(&self) -> Result<NoiseTcpConnection, NetworkError> {
-        let (mut stream, peer_addr) = self
-            .listener
+    /// Accepts a raw inbound TCP socket without blocking the accept loop on Noise handshakes.
+    pub async fn accept_raw(&self) -> Result<(TcpStream, SocketAddr), NetworkError> {
+        self.listener
             .accept()
             .await
-            .map_err(|e| NetworkError::Io(e.to_string()))?;
-        let params: NoiseParams = NOISE_PATTERN
-            .parse()
-            .map_err(|e: snow::Error| NetworkError::Noise(e.to_string()))?;
-        let mut hs = Builder::new(params)
-            .local_private_key(&self.local_static_private)
-            .build_responder()
-            .map_err(|e| NetworkError::Noise(e.to_string()))?;
+            .map_err(|e| NetworkError::Io(e.to_string()))
+    }
 
-        let mut buf = vec![0u8; NOISE_MAX_WIRE_FRAME];
+    /// Executes the Noise XX responder handshake and app handshake under a single total deadline.
+    pub async fn complete_handshake(
+        &self,
+        mut stream: TcpStream,
+        peer_addr: SocketAddr,
+    ) -> Result<NoiseTcpConnection, NetworkError> {
+        let handshake_timeout = self.config.io_timeout.saturating_mul(2);
+        let fut = async {
+            let params: NoiseParams = NOISE_PATTERN
+                .parse()
+                .map_err(|e: snow::Error| NetworkError::Noise(e.to_string()))?;
+            let mut hs = Builder::new(params)
+                .local_private_key(&self.local_static_private)
+                .build_responder()
+                .map_err(|e| NetworkError::Noise(e.to_string()))?;
 
-        // <- e
-        let m1 = read_raw_frame(&mut stream, NOISE_MAX_WIRE_FRAME, self.config.io_timeout).await?;
-        hs.read_message(&m1, &mut buf)
-            .map_err(|e| NetworkError::Noise(e.to_string()))?;
+            let mut buf = vec![0u8; NOISE_MAX_WIRE_FRAME];
 
-        // -> e, ee, s, es
-        let len2 = hs
-            .write_message(&[], &mut buf)
-            .map_err(|e| NetworkError::Noise(e.to_string()))?;
-        write_raw_frame(
-            &mut stream,
-            &buf[..len2],
-            NOISE_MAX_WIRE_FRAME,
-            self.config.io_timeout,
-        )
-        .await?;
+            // <- e
+            let m1 =
+                read_raw_frame(&mut stream, NOISE_MAX_WIRE_FRAME, self.config.io_timeout).await?;
+            hs.read_message(&m1, &mut buf)
+                .map_err(|e| NetworkError::Noise(e.to_string()))?;
 
-        // <- s, se
-        let m3 = read_raw_frame(&mut stream, NOISE_MAX_WIRE_FRAME, self.config.io_timeout).await?;
-        hs.read_message(&m3, &mut buf)
-            .map_err(|e| NetworkError::Noise(e.to_string()))?;
+            // -> e, ee, s, es
+            let len2 = hs
+                .write_message(&[], &mut buf)
+                .map_err(|e| NetworkError::Noise(e.to_string()))?;
+            write_raw_frame(
+                &mut stream,
+                &buf[..len2],
+                NOISE_MAX_WIRE_FRAME,
+                self.config.io_timeout,
+            )
+            .await?;
 
-        let remote_static = hs.get_remote_static().ok_or(NetworkError::PeerAuthFailed)?;
-        let peer_id = derive_peer_id(remote_static);
-        let noise = hs
-            .into_transport_mode()
-            .map_err(|e| NetworkError::Noise(e.to_string()))?;
+            // <- s, se
+            let m3 =
+                read_raw_frame(&mut stream, NOISE_MAX_WIRE_FRAME, self.config.io_timeout).await?;
+            hs.read_message(&m3, &mut buf)
+                .map_err(|e| NetworkError::Noise(e.to_string()))?;
 
-        let mut conn = NoiseTcpConnection {
-            stream,
-            noise,
-            peer_id,
-            peer_addr,
-            remote_best_height: 0,
-            replay_cache: ReplayCache::new(self.config.replay_cache_capacity),
-            config: self.config.clone(),
+            let remote_static = hs.get_remote_static().ok_or(NetworkError::PeerAuthFailed)?;
+            let peer_id = derive_peer_id(remote_static);
+            let noise = hs
+                .into_transport_mode()
+                .map_err(|e| NetworkError::Noise(e.to_string()))?;
+
+            let mut conn = NoiseTcpConnection {
+                stream,
+                noise,
+                peer_id,
+                peer_addr,
+                remote_best_height: 0,
+                replay_cache: ReplayCache::new(self.config.replay_cache_capacity),
+                config: self.config.clone(),
+            };
+            conn.exchange_app_handshake(false).await?;
+            Ok::<NoiseTcpConnection, NetworkError>(conn)
         };
-        conn.exchange_app_handshake(false).await?;
-        Ok(conn)
+        timeout(handshake_timeout, fut)
+            .await
+            .map_err(|_| NetworkError::Timeout)?
+    }
+
+    /// Accepts one inbound TCP connection and executes Noise XX responder handshake + app handshake.
+    pub async fn accept(&self) -> Result<NoiseTcpConnection, NetworkError> {
+        let (stream, peer_addr) = self.accept_raw().await?;
+        self.complete_handshake(stream, peer_addr).await
     }
 }
 
@@ -1013,5 +1073,48 @@ mod tests {
         .unwrap();
 
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_tcp_client_does_not_block_concurrent_handshake() {
+        let chain_id = test_chain_id();
+        let kp_srv = generate_noise_static_keypair().unwrap();
+        let kp_cli = generate_noise_static_keypair().unwrap();
+        let mut cfg = TransportConfig::devnet_default(chain_id.clone());
+        cfg.io_timeout = Duration::from_secs(3);
+
+        let listener = Arc::new(
+            NoiseTcpListener::bind("127.0.0.1:0", kp_srv.private.clone(), cfg)
+                .await
+                .unwrap(),
+        );
+        let addr = listener.local_addr().unwrap();
+
+        // Keep an idle raw TCP socket open to simulate a stalled slow client.
+        let _stalled = TcpStream::connect(addr).await.unwrap();
+        let (s1, a1) = listener.accept_raw().await.unwrap();
+        let l1 = Arc::clone(&listener);
+        let stalled_task = tokio::spawn(async move { l1.complete_handshake(s1, a1).await });
+
+        let l2 = Arc::clone(&listener);
+        let fast_srv = tokio::spawn(async move {
+            let (s2, a2) = l2.accept_raw().await.unwrap();
+            l2.complete_handshake(s2, a2).await
+        });
+
+        let dial_cfg = TransportConfig::devnet_default(chain_id);
+
+        let client = timeout(
+            Duration::from_secs(1),
+            dial_noise_tcp(addr, &kp_cli.private, dial_cfg),
+        )
+        .await
+        .expect("honest handshake must not wait behind stalled TCP client")
+        .unwrap();
+        let server_conn = fast_srv.await.unwrap().unwrap();
+        assert_eq!(server_conn.peer_id(), &derive_peer_id(&kp_cli.public));
+        assert_eq!(client.peer_id(), &derive_peer_id(&kp_srv.public));
+
+        stalled_task.abort();
     }
 }

@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
 use tracing::{debug, info, warn};
 
 #[cfg(unix)]
@@ -60,6 +60,16 @@ const MAX_FUTURE_HEADERS: usize = 128;
 const MAX_FUTURE_ROUND_LOOKAHEAD: Round = 16;
 const MAX_HEADER_META_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FINALIZED_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+const MAX_INBOUND_EVENT_QUEUE: usize = 1024;
+const RATE_LIMIT_PRUNE_INTERVAL_MS: u64 = 1_000;
+const RATE_LIMIT_WINDOW_TTL_SEC: u64 = 60;
+
+fn prune_rate_limiter_windows(limiter: &StdMutex<PeerRateLimiter>, now_sec: u64) {
+    if let Ok(mut guard) = limiter.lock() {
+        guard.prune_older_than(now_sec.saturating_sub(RATE_LIMIT_WINDOW_TTL_SEC));
+    }
+}
 
 fn effective_p2p_advertise_addr(config: &NodeConfig, listen_addr: SocketAddr) -> Option<String> {
     if let Some(adv) = &config.p2p_advertise_addr {
@@ -1786,58 +1796,61 @@ fn spawn_peer_connection_tasks(
     conn: NoiseTcpConnection,
     is_inbound: bool,
     rate_limiter: Arc<StdMutex<PeerRateLimiter>>,
-    event_tx: mpsc::UnboundedSender<InboundEvent>,
+    event_tx: mpsc::Sender<InboundEvent>,
     conn_id: u64,
 ) {
     let remote_peer = conn.peer_id().clone();
     let (mut reader, mut writer) = conn.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<NetworkMessage>(256);
 
-    let _ = event_tx.send(InboundEvent::PeerConnected {
-        peer_id: remote_peer.clone(),
-        conn_id,
-        is_inbound,
-        writer_tx: out_tx,
-    });
-
     tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if writer.send_message(&msg).await.is_err() {
-                break;
-            }
+        let connected = InboundEvent::PeerConnected {
+            peer_id: remote_peer.clone(),
+            conn_id,
+            is_inbound,
+            writer_tx: out_tx,
+        };
+        if event_tx.send(connected).await.is_err() {
+            return;
         }
-    });
 
-    let event_tx_read = event_tx;
-    let peer_for_read = remote_peer;
-    tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if writer.send_message(&msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         loop {
             match reader.recv_message(Some(rate_limiter.as_ref())).await {
                 Ok(msg) => {
-                    if event_tx_read
-                        .send(InboundEvent::Message {
-                            from_peer: peer_for_read.clone(),
-                            msg: Box::new(msg),
-                        })
-                        .is_err()
-                    {
-                        break;
+                    let ev = InboundEvent::Message {
+                        from_peer: remote_peer.clone(),
+                        msg: Box::new(msg),
+                    };
+                    match event_tx.try_send(ev) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 Err(NetworkError::ReplayDetected) | Err(NetworkError::RateLimited) => {
-                    let _ = event_tx_read.send(InboundEvent::RejectedInbound { is_stale: true });
+                    let _ = event_tx.try_send(InboundEvent::RejectedInbound { is_stale: true });
                 }
                 Err(NetworkError::PayloadTooLarge { .. }) | Err(NetworkError::Serialization(_)) => {
-                    let _ = event_tx_read.send(InboundEvent::RejectedInbound { is_stale: false });
+                    let _ = event_tx.try_send(InboundEvent::RejectedInbound { is_stale: false });
                     break;
                 }
                 Err(_) => break,
             }
         }
-        let _ = event_tx_read.send(InboundEvent::PeerDisconnected {
-            peer_id: peer_for_read,
-            conn_id,
-        });
+        writer_task.abort();
+        let _ = event_tx
+            .send(InboundEvent::PeerDisconnected {
+                peer_id: remote_peer,
+                conn_id,
+            })
+            .await;
     });
 }
 
@@ -2245,7 +2258,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         halted_reason: None,
     }));
 
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<InboundEvent>();
+    let (event_tx, mut event_rx) = mpsc::channel::<InboundEvent>(MAX_INBOUND_EVENT_QUEUE);
 
     // 1. RPC HTTP server task
     {
@@ -2292,31 +2305,56 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         let ev_tx = event_tx.clone();
         let rl = Arc::clone(&rate_limiter);
         let local_peer = p2p_identity.peer_id.clone();
+        let listener = Arc::new(p2p_listener);
+        let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         tokio::spawn(async move {
             loop {
-                match p2p_listener.accept().await {
-                    Ok(conn) => {
-                        let mut guard = rt.lock().await;
-                        if guard.peers.len() >= guard.config.bootstrap_peers.len().max(64) {
+                match listener.accept_raw().await {
+                    Ok((stream, peer_addr)) => {
+                        let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+                            let ev = InboundEvent::RejectedInbound { is_stale: false };
+                            let _ = ev_tx.try_send(ev);
                             continue;
-                        }
-                        if conn.peer_id() == &local_peer {
-                            continue;
-                        }
-                        let conn_id = guard.next_conn_id;
-                        guard.next_conn_id += 1;
-                        drop(guard);
-                        spawn_peer_connection_tasks(
-                            conn,
-                            true,
-                            Arc::clone(&rl),
-                            ev_tx.clone(),
-                            conn_id,
-                        );
+                        };
+                        let listener_hs = Arc::clone(&listener);
+                        let rt_hs = Arc::clone(&rt);
+                        let ev_tx_hs = ev_tx.clone();
+                        let rl_hs = Arc::clone(&rl);
+                        let local_peer_hs = local_peer.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            match listener_hs.complete_handshake(stream, peer_addr).await {
+                                Ok(conn) => {
+                                    let mut guard = rt_hs.lock().await;
+                                    let cap = guard.config.bootstrap_peers.len().max(64);
+                                    if guard.peers.len() >= cap {
+                                        return;
+                                    }
+                                    if conn.peer_id() == &local_peer_hs {
+                                        return;
+                                    }
+                                    let conn_id = guard.next_conn_id;
+                                    guard.next_conn_id += 1;
+                                    drop(guard);
+                                    spawn_peer_connection_tasks(
+                                        conn, true, rl_hs, ev_tx_hs, conn_id,
+                                    );
+                                }
+                                Err(err) => {
+                                    debug!(
+                                        error = %err,
+                                        "Inbound Noise TCP accept rejected or failed."
+                                    );
+                                    let ev = InboundEvent::RejectedInbound { is_stale: false };
+                                    let _ = ev_tx_hs.try_send(ev);
+                                }
+                            }
+                        });
                     }
                     Err(err) => {
-                        debug!(error = %err, "Inbound Noise TCP accept rejected or failed.");
-                        let _ = ev_tx.send(InboundEvent::RejectedInbound { is_stale: false });
+                        debug!(error = %err, "Inbound TCP accept failed.");
+                        let ev = InboundEvent::RejectedInbound { is_stale: false };
+                        let _ = ev_tx.try_send(ev);
                     }
                 }
             }
@@ -2432,6 +2470,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
 
     // 5. Main consensus & inbound event loop
     let mut consensus_tick = tokio::time::interval(Duration::from_millis(50));
+    let mut last_rate_limit_prune_ms = now;
     loop {
         tokio::select! {
             Some(ev) = event_rx.recv() => {
@@ -2554,6 +2593,12 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                 }
             }
             _ = consensus_tick.tick() => {
+                let tick_ms = now_ms();
+                let elapsed = tick_ms.saturating_sub(last_rate_limit_prune_ms);
+                if elapsed >= RATE_LIMIT_PRUNE_INTERVAL_MS {
+                    last_rate_limit_prune_ms = tick_ms;
+                    prune_rate_limiter_windows(&rate_limiter, tick_ms / 1_000);
+                }
                 let mut guard = runtime.lock().await;
                 guard.progress_consensus();
             }
@@ -3486,5 +3531,31 @@ mod daemon_tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_rate_limiter_windows_evicts_stale_transient_peers() {
+        let policy = RateLimitPolicy::default();
+        let max_peers = policy.max_inbound_peers;
+        let limiter = StdMutex::new(PeerRateLimiter::new(policy));
+        let t0 = 1_000_000u64;
+        for i in 0..max_peers {
+            let pid = PeerId(format!("transient-{i}"));
+            limiter.lock().unwrap().check_message(&pid, t0).unwrap();
+        }
+        let newcomer = PeerId("honest-newcomer".into());
+        assert_eq!(
+            limiter.lock().unwrap().check_message(&newcomer, t0 + 1),
+            Err(NetworkError::MaxPeersExceeded)
+        );
+
+        let before_ttl = t0 + RATE_LIMIT_WINDOW_TTL_SEC;
+        prune_rate_limiter_windows(&limiter, before_ttl);
+        assert_eq!(limiter.lock().unwrap().tracked_peer_count(), max_peers);
+
+        let after_ttl = t0 + RATE_LIMIT_WINDOW_TTL_SEC + 1;
+        prune_rate_limiter_windows(&limiter, after_ttl);
+        assert_eq!(limiter.lock().unwrap().tracked_peer_count(), 0);
+        limiter.lock().unwrap().check_message(&newcomer, after_ttl).unwrap();
     }
 }
