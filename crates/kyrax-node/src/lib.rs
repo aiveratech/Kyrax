@@ -454,6 +454,52 @@ mod tests {
     }
 
     #[test]
+    fn genesis_identity_is_checked_before_validator_state_restore() {
+        use kyrax_storage::{
+            AtomicFileStorage, BatchOp, StorageBackend, StorageNamespace, GENESIS_IDENTITY_KEY,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "kyrax_genesis_preflight_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let store_path = data_dir.join(DEFAULT_NODE_STORE_FILE);
+        let mut store = AtomicFileStorage::open(&store_path).unwrap();
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: GENESIS_IDENTITY_KEY.to_vec(),
+                value: b"pinned-genesis".to_vec(),
+            }])
+            .unwrap();
+        drop(store);
+
+        let mut config = NodeConfig::local_devnet_default("val-preflight").unwrap();
+        config.data_dir = Some(data_dir.clone());
+        config.validator_mode = ValidatorRunMode::PersistentDevnet;
+        config.key_file = None;
+
+        let result = bootstrap_node_with_genesis_identity(
+            &config,
+            None,
+            None,
+            Some("different-genesis"),
+            true,
+        );
+        assert!(matches!(result, Err(NodeError::InvalidGenesis(_))));
+
+        fs::remove_dir_all(&data_dir).unwrap();
+    }
+
+    #[test]
     fn default_config_uses_devnet_and_marks_unproven_consensus() {
         let cfg = NodeConfig::local_devnet_default("val-1").unwrap();
         assert_eq!(cfg.network, "local-devnet");
