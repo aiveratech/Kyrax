@@ -239,11 +239,9 @@ impl AtomicFileStorage {
             fs::rename(&tmp_path, &self.path).map_err(|e| StorageError::Io(e.to_string()))?;
             Ok(())
         })();
-        if let Err(err) = write_result {
-            // Avoid pathname cleanup: the path could be replaced after file creation.
-            // A monotonic suffix keeps a failed attempt from blocking the next retry.
-            return Err(err);
-        }
+        // Avoid pathname cleanup: the path could be replaced after file creation.
+        // A monotonic suffix keeps a failed attempt from blocking the next retry.
+        write_result?;
         let dir = File::open(parent).map_err(|e| StorageError::Io(e.to_string()))?;
         dir.sync_all()
             .map_err(|e| StorageError::Io(e.to_string()))?;
