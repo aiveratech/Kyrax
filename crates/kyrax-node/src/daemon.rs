@@ -2822,11 +2822,13 @@ mod daemon_tests {
     }
 
     fn genesis_test_store_path(label: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "kyrax_genesis_identity_{label}_{}_{}",
-            std::process::id(),
-            now_ms()
-        )).join("node_state.stg")
+        std::env::temp_dir()
+            .join(format!(
+                "kyrax_genesis_identity_{label}_{}_{}",
+                std::process::id(),
+                now_ms()
+            ))
+            .join("node_state.stg")
     }
 
     #[test]
