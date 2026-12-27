@@ -2203,7 +2203,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         .as_ref()
         .map(GenesisConfig::canonical_genesis_hash)
         .transpose()?;
-    let (mut store, validator) = crate::bootstrap_node_with_genesis_identity(
+    let (store, validator) = crate::bootstrap_node_with_genesis_identity(
         &cfg,
         None,
         None,
