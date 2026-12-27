@@ -2856,8 +2856,7 @@ mod daemon_tests {
             ));
 
             let mut changed_address = genesis.clone();
-            changed_address.validators[0].address =
-                format!("kyx1_{}", "ff".repeat(32));
+            changed_address.validators[0].address = format!("kyx1_{}", "ff".repeat(32));
             let changed_address_hash = changed_address.canonical_genesis_hash().unwrap();
             assert_ne!(original_hash, changed_address_hash);
             assert!(matches!(
