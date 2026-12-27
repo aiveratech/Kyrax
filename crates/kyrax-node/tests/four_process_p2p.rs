@@ -685,23 +685,43 @@ fn four_real_node_processes_discover_consensus_reject_attacks_and_recover() {
         for voter in &blk4.voters {
             assert!(val_addrs.contains(voter));
         }
-        let own_vote = st
-            .latest_signed_vote
-            .as_ref()
-            .expect("each node has a verified own signed vote");
-        own_vote
-            .verify(&chain_id)
-            .expect("own vote Ed25519 sig valid");
-        println!(
-            "Node {} | peer_id={} | peers={} | finalized_h={} | h4_hash={} | qc_voters={} | wm_h={} | vote_sig_ok=true",
-            st.node_id,
-            st.peer_id,
-            st.connected_peers,
-            st.finalized_height,
-            blk4.block_hash,
-            blk4.voter_count,
-            st.watermark.last_height
-        );
+        if let Some(own_vote) = st.latest_signed_vote.as_ref() {
+            own_vote
+                .verify(&chain_id)
+                .expect("own vote Ed25519 sig valid");
+            println!(
+                "Node {} | peer_id={} | peers={} | finalized_h={} | h4_hash={} | qc_voters={} | wm_h={} | vote_sig_ok=true",
+                st.node_id,
+                st.peer_id,
+                st.connected_peers,
+                st.finalized_height,
+                blk4.block_hash,
+                blk4.voter_count,
+                st.watermark.last_height
+            );
+        } else {
+            // A restarted validator may catch up from a verified Commit QC without
+            // signing a new vote. Its persisted watermark is checked above; the
+            // finalized block's QC is independently verified for every node here.
+            assert_eq!(
+                st.node_id, specs[3].node_id,
+                "only restarted val-4 may lack an in-memory latest signed vote"
+            );
+            assert!(
+                st.watermark.last_height >= 2,
+                "restarted val-4 must retain its signing watermark"
+            );
+            println!(
+                "Node {} | peer_id={} | peers={} | finalized_h={} | h4_hash={} | qc_voters={} | wm_h={} | vote_sig_ok=not-emitted-after-restart",
+                st.node_id,
+                st.peer_id,
+                st.connected_peers,
+                st.finalized_height,
+                blk4.block_hash,
+                blk4.voter_count,
+                st.watermark.last_height
+            );
+        }
         h4_hashes.insert(blk4.block_hash);
     }
     assert_eq!(
