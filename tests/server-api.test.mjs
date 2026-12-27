@@ -770,7 +770,7 @@ test('Bearer token auth, CORS origin checks, and rate limiting protect /api/*', 
 test('portal binds to loopback by default and requires a token for non-loopback binds', async (t) => {
   const localPortal = await startPortal();
   t.after(() => localPortal.stop());
-  assert.match(localPortal.getLogs(), /127\\.0\\.0\\.1/);
+  assert.match(localPortal.getLogs(), /127\.0\.0\.1/);
 
   await assert.rejects(
     startPortal({ PORTAL_HOST: '0.0.0.0', KYRAX_PORTAL_API_TOKEN: '' }),
