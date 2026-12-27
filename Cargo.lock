@@ -385,6 +385,7 @@ name = "kyrax-storage"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "libc",
  "serde",
  "sha2",
  "thiserror",
