@@ -2790,7 +2790,7 @@ mod daemon_tests {
             .collect::<Vec<_>>();
 
         assert!(try_acquire_http_connection_slot(&semaphore).is_none());
-        permits.pop();
+        drop(permits.pop());
         assert!(try_acquire_http_connection_slot(&semaphore).is_some());
     }
 
