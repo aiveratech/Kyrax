@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(not(unix))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(not(unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +27,7 @@ use secure_fs::SecureSnapshotPath;
 use thiserror::Error;
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 pub const LATEST_HEIGHT_KEY: &[u8] = b"meta:latest_height";
 pub const LATEST_STATE_ROOT_KEY: &[u8] = b"meta:latest_state_root";
