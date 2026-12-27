@@ -61,9 +61,16 @@ const MAX_FUTURE_ROUND_LOOKAHEAD: Round = 16;
 const MAX_HEADER_META_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FINALIZED_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 128;
 const MAX_INBOUND_EVENT_QUEUE: usize = 1024;
 const RATE_LIMIT_PRUNE_INTERVAL_MS: u64 = 1_000;
 const RATE_LIMIT_WINDOW_TTL_SEC: u64 = 60;
+
+fn try_acquire_http_connection_slot(
+    semaphore: &Arc<Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    Arc::clone(semaphore).try_acquire_owned().ok()
+}
 
 fn prune_rate_limiter_windows(limiter: &StdMutex<PeerRateLimiter>, now_sec: u64) {
     if let Ok(mut guard) = limiter.lock() {
@@ -2391,15 +2398,24 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
 
     let (event_tx, mut event_rx) = mpsc::channel::<InboundEvent>(MAX_INBOUND_EVENT_QUEUE);
 
+    // One shared limit bounds the combined RPC and metrics HTTP task count.
+    let http_connection_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
+
     // 1. RPC HTTP server task
     {
         let rt = Arc::clone(&runtime);
+        let connection_sem = Arc::clone(&http_connection_sem);
         tokio::spawn(async move {
             loop {
                 match rpc_listener.accept().await {
                     Ok((stream, _)) => {
+                        let Some(permit) = try_acquire_http_connection_slot(&connection_sem) else {
+                            drop(stream);
+                            continue;
+                        };
                         let rt_req = Arc::clone(&rt);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_http_request(stream, rt_req, false).await;
                         });
                     }
@@ -2415,12 +2431,18 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     // 2. Optional dedicated Prometheus /metrics server task
     if let Some(m_listener) = metrics_listener {
         let rt = Arc::clone(&runtime);
+        let connection_sem = Arc::clone(&http_connection_sem);
         tokio::spawn(async move {
             loop {
                 match m_listener.accept().await {
                     Ok((stream, _)) => {
+                        let Some(permit) = try_acquire_http_connection_slot(&connection_sem) else {
+                            drop(stream);
+                            continue;
+                        };
                         let rt_req = Arc::clone(&rt);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_http_request(stream, rt_req, true).await;
                         });
                     }
@@ -2758,6 +2780,18 @@ mod daemon_tests {
                 "deterministic injected persistence failure".into(),
             ))
         }
+    }
+
+    #[test]
+    fn http_connection_slots_bound_rpc_and_metrics_handlers() {
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
+        let mut permits = (0..MAX_CONCURRENT_HTTP_CONNECTIONS)
+            .map(|_| try_acquire_http_connection_slot(&semaphore).expect("slot available"))
+            .collect::<Vec<_>>();
+
+        assert!(try_acquire_http_connection_slot(&semaphore).is_none());
+        drop(permits.pop());
+        assert!(try_acquire_http_connection_slot(&semaphore).is_some());
     }
 
     #[test]

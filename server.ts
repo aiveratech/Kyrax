@@ -1371,7 +1371,13 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT || 3000);
-  const host = process.env.PORTAL_HOST?.trim() || '0.0.0.0';
+  const host = process.env.PORTAL_HOST?.trim() || '127.0.0.1';
+  const portalToken = process.env.KYRAX_PORTAL_API_TOKEN?.trim();
+  if (!isLoopbackHostname(host) && !portalToken) {
+    throw new Error(
+      'KYRAX_PORTAL_API_TOKEN is required when PORTAL_HOST is not a loopback address.'
+    );
+  }
   const server = app.listen(port, host, () => {
     console.log(`KYRAX Developer Portal & Simulation API listening on http://${host}:${port}`);
   });

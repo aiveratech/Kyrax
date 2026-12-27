@@ -167,6 +167,7 @@ async function startPortal(envOverrides = {}) {
       NODE_ENV: 'production',
       PORT: String(port),
       KYRAX_PORTAL_API_TOKEN: '',
+      PORTAL_HOST: '',
       KYRAX_ALLOW_REMOTE_RPC: '0',
       KYRAX_NODE_RPCS: 'http://127.0.0.1:1',
       NO_PROXY: '127.0.0.1,127.0.0.2,localhost,::1',
@@ -762,4 +763,30 @@ test('Bearer token auth, CORS origin checks, and rate limiting protect /api/*', 
     body: JSON.stringify({ scenarioId: 'normal', totalValidators: 4 }),
   });
   assert.equal(clientBAllowed.status, 200);
+});
+
+test('portal binds to loopback by default and requires a token for non-loopback binds', async (t) => {
+  const localPortal = await startPortal();
+  t.after(() => localPortal.stop());
+  await assert.rejects(
+    fetch(`http://127.0.0.2:${localPortal.port}/healthz`, { signal: AbortSignal.timeout(500) })
+  );
+
+  await assert.rejects(
+    startPortal({ PORTAL_HOST: '0.0.0.0', KYRAX_PORTAL_API_TOKEN: '' }),
+    /exited early/
+  );
+
+  const remotePortal = await startPortal({
+    PORTAL_HOST: '0.0.0.0',
+    KYRAX_PORTAL_API_TOKEN: 'required-external-bind-token',
+  });
+  t.after(() => remotePortal.stop());
+
+  const denied = await fetch(`${remotePortal.baseUrl}/api/v1/health`);
+  assert.equal(denied.status, 401);
+  const allowed = await fetch(`${remotePortal.baseUrl}/api/v1/health`, {
+    headers: { Authorization: 'Bearer required-external-bind-token' },
+  });
+  assert.equal(allowed.status, 200);
 });

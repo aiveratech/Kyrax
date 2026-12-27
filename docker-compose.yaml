@@ -178,6 +178,10 @@ services:
       - KYRAX_NETWORK=local-devnet
       - KYRAX_CHAIN_ID=kyrax-local-devnet-0
       - KYRAX_ALLOW_REMOTE_RPC=1
+      # Bind inside the container; host publishing remains restricted to 127.0.0.1 below.
+      - PORTAL_HOST=0.0.0.0
+      # Local-devnet fallback only. Override with a strong secret outside isolated development.
+      - KYRAX_PORTAL_API_TOKEN=${KYRAX_PORTAL_API_TOKEN:-kyrax-local-devnet-only-change-this-token}
       - KYRAX_GENESIS_FILE=/shared/genesis.json
       - KYRAX_NODE_RPCS=http://kyrax-node-1:26657,http://kyrax-node-2:26657,http://kyrax-node-3:26657,http://kyrax-node-4:26657
     ports:
