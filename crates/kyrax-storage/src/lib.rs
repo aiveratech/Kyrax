@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -29,6 +30,7 @@ pub const CONSENSUS_HEADER_META_KEY: &[u8] = b"consensus:header_meta";
 const FILE_MAGIC: &[u8; 8] = b"KYXSTG01";
 const CHECKSUM_LEN: usize = 32;
 const MAX_STORAGE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Logical namespace separating block, transaction index, state, and metadata keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -136,6 +138,22 @@ pub struct AtomicFileStorage {
     entries: SnapshotEntries,
 }
 
+fn create_temp_snapshot_file(path: &Path) -> Result<File, StorageError> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| StorageError::Io(e.to_string()))?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| StorageError::Io(e.to_string()))?;
+    Ok(file)
+}
+
 impl AtomicFileStorage {
     /// Opens an existing snapshot file (failing closed on corruption) or creates an empty store.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
@@ -193,32 +211,20 @@ impl AtomicFileStorage {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
 
+        let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".{}.tmp.{}",
+            ".{}.tmp.{}.{}",
             self.path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("kyrax_store"),
-            std::process::id()
+            std::process::id(),
+            nonce
         );
         let tmp_path = parent.join(tmp_name);
 
-        let mut temp_created = false;
         let write_result = (|| -> Result<(), StorageError> {
-            let mut opts = OpenOptions::new();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-
-            let mut file = opts
-                .open(&tmp_path)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            temp_created = true;
-            #[cfg(unix)]
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| StorageError::Io(e.to_string()))?;
+            let mut file = create_temp_snapshot_file(&tmp_path)?;
 
             file.write_all(FILE_MAGIC)
                 .map_err(|e| StorageError::Io(e.to_string()))?;
@@ -234,9 +240,8 @@ impl AtomicFileStorage {
             Ok(())
         })();
         if let Err(err) = write_result {
-            if temp_created {
-                let _ = fs::remove_file(&tmp_path);
-            }
+            // Avoid pathname cleanup: the path could be replaced after file creation.
+            // A monotonic suffix keeps a failed attempt from blocking the next retry.
             return Err(err);
         }
         let dir = File::open(parent).map_err(|e| StorageError::Io(e.to_string()))?;
@@ -419,12 +424,7 @@ mod tests {
         ));
         symlink(&target, &temp_path).unwrap();
 
-        let mut store = AtomicFileStorage::open(&path).unwrap();
-        let result = store.apply_batch(vec![BatchOp::Put {
-            namespace: StorageNamespace::Metadata,
-            key: b"attack".to_vec(),
-            value: b"payload".to_vec(),
-        }]);
+        let result = create_temp_snapshot_file(&temp_path);
 
         assert!(matches!(result, Err(StorageError::Io(_))));
         assert_eq!(fs::read(&target).unwrap(), b"preserve-target");
