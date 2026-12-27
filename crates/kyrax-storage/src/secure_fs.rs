@@ -198,8 +198,11 @@ impl SecureSnapshotPath {
 }
 
 fn acquire_snapshot_lock(parent_fd: i32, snapshot_name: &OsStr) -> io::Result<File> {
-    let lock_name = format!(".{}.lock", snapshot_name.to_string_lossy());
-    let lock_name = CString::new(lock_name)
+    use std::os::unix::ffi::OsStringExt;
+    let mut lock_bytes = b".".to_vec();
+    lock_bytes.extend_from_slice(snapshot_name.as_bytes());
+    lock_bytes.extend_from_slice(b".lock");
+    let lock_name = CString::new(lock_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid lock file name"))?;
     let fd = unsafe {
         libc::openat(
@@ -320,6 +323,55 @@ mod tests {
         let lock_c = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(lock_c.as_ptr(), 0o600) }, 0);
         assert!(SecureSnapshotPath::open(&path).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn child_process_holds_lock() {
+        let Ok(path) = std::env::var("KYRAX_LOCK_CHILD_PATH") else {
+            return;
+        };
+        let path = Path::new(&path);
+        let _lock = SecureSnapshotPath::open(path).unwrap();
+        let ready = std::env::var("KYRAX_LOCK_CHILD_READY").unwrap();
+        fs::write(ready, b"ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+
+    #[test]
+    fn separate_processes_contend_for_same_lock() {
+        use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let root = unique_dir("process_lock");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let ready = root.join("child.ready");
+        let executable = std::env::current_exe().unwrap();
+        let mut child = Command::new(executable)
+            .arg("--exact")
+            .arg("secure_fs::tests::child_process_holds_lock")
+            .arg("--nocapture")
+            .env("KYRAX_LOCK_CHILD_PATH", &path)
+            .env("KYRAX_LOCK_CHILD_READY", &ready)
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("lock child exited before acquiring lock: {status}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "child process did not acquire lock in time");
+        let error = SecureSnapshotPath::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        let reopened = SecureSnapshotPath::open(&path).unwrap();
+        drop(reopened);
         fs::remove_dir_all(&root).unwrap();
     }
 
