@@ -3556,6 +3556,10 @@ mod daemon_tests {
         let after_ttl = t0 + RATE_LIMIT_WINDOW_TTL_SEC + 1;
         prune_rate_limiter_windows(&limiter, after_ttl);
         assert_eq!(limiter.lock().unwrap().tracked_peer_count(), 0);
-        limiter.lock().unwrap().check_message(&newcomer, after_ttl).unwrap();
+        limiter
+            .lock()
+            .unwrap()
+            .check_message(&newcomer, after_ttl)
+            .unwrap();
     }
 }
