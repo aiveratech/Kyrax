@@ -25,7 +25,12 @@ impl SecureSnapshotPath {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file_name = path
             .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "snapshot path has no file name"))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot path has no file name",
+                )
+            })?
             .to_os_string();
 
         let mut current = open_start_directory(path.is_absolute())?;
@@ -66,9 +71,8 @@ impl SecureSnapshotPath {
                     return Err(error);
                 }
 
-                let mkdir_result = unsafe {
-                    libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o700)
-                };
+                let mkdir_result =
+                    unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o700) };
                 if mkdir_result < 0 {
                     let mkdir_error = io::Error::last_os_error();
                     // A concurrent creator is acceptable only if the subsequent
@@ -137,8 +141,9 @@ impl SecureSnapshotPath {
             std::process::id(),
             nonce
         );
-        let temp = CString::new(temp_name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid temporary file name"))?;
+        let temp = CString::new(temp_name).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid temporary file name")
+        })?;
 
         let fd = unsafe {
             libc::openat(
@@ -195,7 +200,11 @@ fn duplicate_fd(fd: i32) -> io::Result<i32> {
 }
 
 fn open_start_directory(absolute: bool) -> io::Result<OwnedFd> {
-    let path = if absolute { b"/\0".as_slice() } else { b".\0".as_slice() };
+    let path = if absolute {
+        b"/\0".as_slice()
+    } else {
+        b".\0".as_slice()
+    };
     let fd = unsafe {
         libc::open(
             path.as_ptr().cast(),
@@ -222,7 +231,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_dir(label: &str) -> std::path::PathBuf {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         std::env::temp_dir().join(format!("kyrax_secure_{label}_{nonce}"))
     }
 
