@@ -161,7 +161,7 @@ impl AtomicFileStorage {
         let mut read_options = OpenOptions::new();
         read_options.read(true);
         #[cfg(unix)]
-        read_options.custom_flags(libc::O_NOFOLLOW);
+        read_options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
 
         let file = match read_options.open(&path) {
             Ok(file) => file,
@@ -173,6 +173,17 @@ impl AtomicFileStorage {
             }
             Err(error) => return Err(StorageError::Io(error.to_string())),
         };
+
+        // Reject FIFOs, sockets, devices, and directories before attempting to read.
+        // O_NONBLOCK above prevents a FIFO open from waiting for a writer on Unix.
+        let metadata = file
+            .metadata()
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        if !metadata.file_type().is_file() {
+            return Err(StorageError::Io(
+                "snapshot path is not a regular file".to_string(),
+            ));
+        }
 
         let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
         let max_file_bytes = MAX_STORAGE_SNAPSHOT_BYTES + header_len as u64;
@@ -385,6 +396,30 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_file_storage_rejects_fifo_snapshot_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = unique_temp_path("snapshot_fifo");
+        let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path_c is a valid NUL-terminated path and mkfifo does not retain it.
+        let result = unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        assert!(matches!(
+            AtomicFileStorage::open(&path),
+            Err(StorageError::Io(message)) if message == "snapshot path is not a regular file"
+        ));
+
+        fs::remove_file(&path).unwrap();
     }
 
     #[cfg(unix)]
