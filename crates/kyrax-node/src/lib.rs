@@ -15,7 +15,7 @@ pub use metrics::NodeMetrics;
 
 use kyrax_consensus::{QuorumModel, ValidatorInfo, CONSENSUS_MATURITY_STATUS};
 use kyrax_cryptography::{sha256_domain, KeyPair};
-use kyrax_storage::AtomicFileStorage;
+use kyrax_storage::{AtomicFileStorage, BatchOp, StorageBackend, StorageNamespace, GENESIS_IDENTITY_KEY};
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256};
 use kyrax_validator::{
     EphemeralKeyManager, ExternalHsmKeyManager, FileKeyManager, HsmProvider, KeyManager,
@@ -224,6 +224,19 @@ pub fn bootstrap_node_with_hsm(
     persistent_key: Option<KeyPair>,
     hsm_provider: Option<Box<dyn HsmProvider>>,
 ) -> Result<(AtomicFileStorage, ValidatorNode), NodeError> {
+    bootstrap_node_with_genesis_identity(config, persistent_key, hsm_provider, None, false)
+}
+
+/// Bootstraps storage only after enforcing the configured genesis identity.
+/// The daemon uses this entry point so the genesis pin is checked before validator
+/// construction can restore persisted signing watermark state.
+pub(crate) fn bootstrap_node_with_genesis_identity(
+    config: &NodeConfig,
+    persistent_key: Option<KeyPair>,
+    hsm_provider: Option<Box<dyn HsmProvider>>,
+    genesis_hash: Option<&str>,
+    enforce_genesis_identity: bool,
+) -> Result<(AtomicFileStorage, ValidatorNode), NodeError> {
     if config.validator_mode == ValidatorRunMode::ProductionValidator || !config.simulated_mode {
         if hsm_provider.is_none() {
             return Err(NodeError::MissingHsmProvider);
@@ -236,8 +249,11 @@ pub fn bootstrap_node_with_hsm(
 
     let data_dir = config.data_dir.as_ref().ok_or(NodeError::MissingDataDir)?;
     let store_path = data_dir.join(DEFAULT_NODE_STORE_FILE);
-    let store =
+    let mut store =
         AtomicFileStorage::open(&store_path).map_err(|e| NodeError::StorageError(e.to_string()))?;
+    if enforce_genesis_identity {
+        crate::daemon::ensure_genesis_identity(&mut store, genesis_hash)?;
+    }
 
     let key_manager: Box<dyn KeyManager> = match config.validator_mode {
         ValidatorRunMode::PersistentDevnet => {
