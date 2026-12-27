@@ -12,11 +12,14 @@ use bincode::Options;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(any(not(unix), test))]
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 #[cfg(not(unix))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 #[cfg(not(unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,8 +29,8 @@ mod secure_fs;
 use secure_fs::SecureSnapshotPath;
 use thiserror::Error;
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+#[cfg(any(not(unix), test))]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub const LATEST_HEIGHT_KEY: &[u8] = b"meta:latest_height";
 pub const LATEST_STATE_ROOT_KEY: &[u8] = b"meta:latest_state_root";
@@ -143,13 +146,14 @@ fn decode_snapshot_entries(payload: &[u8], limit: u64) -> Result<SnapshotEntries
 /// Crash-safe, fail-closed single-file KV store for local devnet watermark and consensus
 /// state recovery. Commits use write-to-temp, `sync_all()`, atomic rename, and SHA-256 verification.
 pub struct AtomicFileStorage {
+    #[cfg(not(unix))]
     path: PathBuf,
     entries: SnapshotEntries,
     #[cfg(unix)]
     secure_path: SecureSnapshotPath,
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 fn create_temp_snapshot_file(path: &Path) -> Result<File, StorageError> {
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
@@ -229,6 +233,7 @@ impl AtomicFileStorage {
         let entries = decode_snapshot_entries(payload, MAX_STORAGE_SNAPSHOT_BYTES)?;
 
         Ok(Self {
+            #[cfg(not(unix))]
             path,
             entries,
             #[cfg(unix)]
@@ -250,7 +255,7 @@ impl AtomicFileStorage {
             self.secure_path
                 .replace_snapshot(&snapshot_bytes)
                 .map_err(|error| StorageError::Io(error.to_string()))?;
-            return Ok(());
+            Ok(())
         }
 
         #[cfg(not(unix))]
