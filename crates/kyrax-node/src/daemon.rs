@@ -2807,6 +2807,111 @@ mod daemon_tests {
         }
     }
 
+    fn sample_genesis_config() -> GenesisConfig {
+        GenesisConfig {
+            chain_id: "kyrax-aud006-test".to_string(),
+            target_block_time_ms: 250,
+            validators: (1..=4)
+                .map(|i| GenesisValidator {
+                    id: format!("validator-{i}"),
+                    address: format!("kyx1_{}", format!("{i:02x}").repeat(32)),
+                    voting_power: 100,
+                })
+                .collect(),
+        }
+    }
+
+    fn genesis_test_store_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "kyrax_genesis_identity_{label}_{}_{}",
+            std::process::id(),
+            now_ms()
+        )).join("node_state.stg")
+    }
+
+    #[test]
+    fn genesis_identity_accepts_same_genesis_restart_and_rejects_g02_g03_g04_changes() {
+        let path = genesis_test_store_path("restart");
+        let genesis = sample_genesis_config();
+        let original_hash = genesis.canonical_genesis_hash().unwrap();
+
+        {
+            let mut store = AtomicFileStorage::open(&path).unwrap();
+            ensure_genesis_identity(&mut store, Some(&original_hash)).unwrap();
+        }
+
+        {
+            let mut reopened = AtomicFileStorage::open(&path).unwrap();
+            ensure_genesis_identity(&mut reopened, Some(&original_hash)).unwrap();
+
+            let mut changed_power = genesis.clone();
+            changed_power.validators[0].voting_power += 1;
+            let changed_power_hash = changed_power.canonical_genesis_hash().unwrap();
+            assert_ne!(original_hash, changed_power_hash);
+            assert!(matches!(
+                ensure_genesis_identity(&mut reopened, Some(&changed_power_hash)),
+                Err(NodeError::InvalidGenesis(_))
+            ));
+
+            let mut changed_address = genesis.clone();
+            changed_address.validators[0].address =
+                format!("kyx1_{}", "ff".repeat(32));
+            let changed_address_hash = changed_address.canonical_genesis_hash().unwrap();
+            assert_ne!(original_hash, changed_address_hash);
+            assert!(matches!(
+                ensure_genesis_identity(&mut reopened, Some(&changed_address_hash)),
+                Err(NodeError::InvalidGenesis(_))
+            ));
+
+            let mut changed_block_time = genesis.clone();
+            changed_block_time.target_block_time_ms += 1;
+            let changed_block_time_hash = changed_block_time.canonical_genesis_hash().unwrap();
+            assert_ne!(original_hash, changed_block_time_hash);
+            assert!(matches!(
+                ensure_genesis_identity(&mut reopened, Some(&changed_block_time_hash)),
+                Err(NodeError::InvalidGenesis(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn genesis_identity_rejects_nonempty_legacy_store_without_pin() {
+        let path = genesis_test_store_path("legacy");
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: b"meta:legacy_record".to_vec(),
+                value: b"existing-state".to_vec(),
+            }])
+            .unwrap();
+
+        let hash = sample_genesis_config().canonical_genesis_hash().unwrap();
+        assert!(matches!(
+            ensure_genesis_identity(&mut store, Some(&hash)),
+            Err(NodeError::InvalidGenesis(_))
+        ));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn genesis_identity_rejects_removing_configured_genesis_file() {
+        let path = genesis_test_store_path("missing_file");
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        let hash = sample_genesis_config().canonical_genesis_hash().unwrap();
+        ensure_genesis_identity(&mut store, Some(&hash)).unwrap();
+
+        assert!(matches!(
+            ensure_genesis_identity(&mut store, None),
+            Err(NodeError::InvalidGenesis(_))
+        ));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn staged_vote_is_not_installed_when_snapshot_persistence_fails() {
         let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
