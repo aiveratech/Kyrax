@@ -15,7 +15,7 @@ pub use metrics::NodeMetrics;
 
 use kyrax_consensus::{QuorumModel, ValidatorInfo, CONSENSUS_MATURITY_STATUS};
 use kyrax_cryptography::{sha256_domain, KeyPair};
-use kyrax_storage::{AtomicFileStorage, BatchOp, StorageBackend, StorageNamespace, GENESIS_IDENTITY_KEY};
+use kyrax_storage::AtomicFileStorage;
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256};
 use kyrax_validator::{
     EphemeralKeyManager, ExternalHsmKeyManager, FileKeyManager, HsmProvider, KeyManager,
