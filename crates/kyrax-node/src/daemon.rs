@@ -273,8 +273,8 @@ pub fn load_or_create_p2p_identity(path: &Path) -> Result<P2pStaticIdentity, Nod
 fn verify_p2p_key_permissions(path: &Path) -> Result<(), NodeError> {
     #[cfg(unix)]
     {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
+        let meta =
+            fs::symlink_metadata(path).map_err(|e| NodeError::RuntimeError(e.to_string()))?;
         if meta.file_type().is_symlink() {
             return Err(NodeError::RuntimeError(
                 "p2p_static.key path must not be a symlink".into(),
