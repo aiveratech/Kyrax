@@ -195,7 +195,7 @@ fn duplicate_fd(fd: i32) -> io::Result<i32> {
 }
 
 fn open_start_directory(absolute: bool) -> io::Result<OwnedFd> {
-    let path = if absolute { b"/\\0".as_slice() } else { b".\\0".as_slice() };
+    let path = if absolute { b"/\0".as_slice() } else { b".\0".as_slice() };
     let fd = unsafe {
         libc::open(
             path.as_ptr().cast(),
