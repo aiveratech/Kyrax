@@ -31,7 +31,7 @@ use kyrax_storage::{
     CONSENSUS_HEIGHT_STATE_KEY, VALIDATOR_WATERMARK_KEY,
 };
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256, Round};
-use kyrax_validator::{ValidatorError, ValidatorNode};
+use kyrax_validator::{SigningWatermark, ValidatorError, ValidatorNode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -543,37 +543,55 @@ fn save_finalized_block(
     record: &FinalizedBlockRecord,
     next_height_state: &HeightConsensusState,
 ) -> Result<(), NodeError> {
+    save_finalized_block_with_watermark(store, record, next_height_state, None)
+}
+
+fn save_finalized_block_with_watermark(
+    store: &mut dyn StorageBackend,
+    record: &FinalizedBlockRecord,
+    next_height_state: &HeightConsensusState,
+    watermark: Option<&SigningWatermark>,
+) -> Result<(), NodeError> {
     let encoded = bincode::serialize(record).map_err(|e| NodeError::StorageError(e.to_string()))?;
     let next_height_bytes = next_height_state
         .to_bytes()
         .map_err(|e| NodeError::StorageError(e.to_string()))?;
+    let mut ops = vec![
+        BatchOp::Put {
+            namespace: StorageNamespace::Blocks,
+            key: block_storage_key(record.height),
+            value: encoded,
+        },
+        BatchOp::Put {
+            namespace: StorageNamespace::Metadata,
+            key: kyrax_storage::LATEST_HEIGHT_KEY.to_vec(),
+            value: record.height.to_le_bytes().to_vec(),
+        },
+        BatchOp::Put {
+            namespace: StorageNamespace::Metadata,
+            key: kyrax_storage::LATEST_STATE_ROOT_KEY.to_vec(),
+            value: record.block_hash.as_bytes().to_vec(),
+        },
+        BatchOp::Put {
+            namespace: StorageNamespace::ValidatorState,
+            key: CONSENSUS_HEIGHT_STATE_KEY.to_vec(),
+            value: next_height_bytes,
+        },
+        BatchOp::Delete {
+            namespace: StorageNamespace::ValidatorState,
+            key: CONSENSUS_HEADER_META_KEY.to_vec(),
+        },
+    ];
+    if let Some(wm) = watermark {
+        let wm_bytes = bincode::serialize(wm).map_err(|e| NodeError::StorageError(e.to_string()))?;
+        ops.push(BatchOp::Put {
+            namespace: StorageNamespace::ValidatorState,
+            key: VALIDATOR_WATERMARK_KEY.to_vec(),
+            value: wm_bytes,
+        });
+    }
     store
-        .apply_batch(vec![
-            BatchOp::Put {
-                namespace: StorageNamespace::Blocks,
-                key: block_storage_key(record.height),
-                value: encoded,
-            },
-            BatchOp::Put {
-                namespace: StorageNamespace::Metadata,
-                key: kyrax_storage::LATEST_HEIGHT_KEY.to_vec(),
-                value: record.height.to_le_bytes().to_vec(),
-            },
-            BatchOp::Put {
-                namespace: StorageNamespace::Metadata,
-                key: kyrax_storage::LATEST_STATE_ROOT_KEY.to_vec(),
-                value: record.block_hash.as_bytes().to_vec(),
-            },
-            BatchOp::Put {
-                namespace: StorageNamespace::ValidatorState,
-                key: CONSENSUS_HEIGHT_STATE_KEY.to_vec(),
-                value: next_height_bytes,
-            },
-            BatchOp::Delete {
-                namespace: StorageNamespace::ValidatorState,
-                key: CONSENSUS_HEADER_META_KEY.to_vec(),
-            },
-        ])
+        .apply_batch(ops)
         .map_err(|e| NodeError::StorageError(e.to_string()))
 }
 
@@ -904,52 +922,12 @@ impl NodeRuntime {
                         "Failed recording own signed vote."
                     );
                 } else {
-                    let snapshot_result = staged
-                        .to_bytes()
-                        .map_err(|err| ValidatorError::PersistenceError(err.to_string()));
-                    let watermark_result = bincode::serialize(&candidate_watermark)
-                        .map_err(|err| ValidatorError::PersistenceError(err.to_string()));
-                    let header_meta_result =
-                        serialize_verified_headers(staged.height, &self.verified_headers)
-                            .map_err(|err| ValidatorError::PersistenceError(err.to_string()));
-                    match (snapshot_result, watermark_result, header_meta_result) {
-                        (Ok(snapshot), Ok(watermark), Ok(header_meta)) => {
-                            match self.store.apply_batch(vec![
-                                BatchOp::Put {
-                                    namespace: StorageNamespace::ValidatorState,
-                                    key: CONSENSUS_HEIGHT_STATE_KEY.to_vec(),
-                                    value: snapshot,
-                                },
-                                BatchOp::Put {
-                                    namespace: StorageNamespace::ValidatorState,
-                                    key: VALIDATOR_WATERMARK_KEY.to_vec(),
-                                    value: watermark,
-                                },
-                                BatchOp::Put {
-                                    namespace: StorageNamespace::ValidatorState,
-                                    key: CONSENSUS_HEADER_META_KEY.to_vec(),
-                                    value: header_meta,
-                                },
-                            ]) {
-                                Ok(()) => {
-                                    self.hstate = staged;
-                                    self.validator
-                                        .install_signing_watermark(candidate_watermark);
-                                    self.signed_phases.insert((height, round, phase));
-                                    self.latest_own_signed_vote = Some(signed_vote.clone());
-                                    self.active_votes
-                                        .insert((height, round, phase), signed_vote.clone());
-                                    self.broadcast(NetworkMessage::ConsensusVote(signed_vote));
-                                }
-                                Err(err) => self.halt_consensus(format!(
-                                    "persist local vote state and watermark: {err}"
-                                )),
-                            }
-                        }
-                        (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
-                            self.halt_consensus(format!("serialize local vote state: {err}"));
-                        }
-                    }
+                    self.commit_staged_vote_state(
+                        &model,
+                        staged,
+                        Some((signed_vote, candidate_watermark)),
+                        "persist local vote state and watermark",
+                    );
                 }
             }
             Err(ValidatorError::DoubleSignPrevented)
@@ -995,16 +973,14 @@ impl NodeRuntime {
             let mut staged = self.hstate.clone();
             match staged.record_vote(&model, v) {
                 Ok(()) => {
-                    match save_height_state_and_headers(
-                        &mut self.store,
-                        &staged,
-                        &self.verified_headers,
-                    ) {
-                        Ok(()) => self.hstate = staged,
-                        Err(err) => {
-                            self.halt_consensus(format!("persist buffered vote replay: {err}"));
-                            return;
-                        }
+                    self.commit_staged_vote_state(
+                        &model,
+                        staged,
+                        None,
+                        "persist buffered vote replay",
+                    );
+                    if self.halted_reason.is_some() || self.hstate.height != height {
+                        return;
                     }
                 }
                 Err(err) => {
@@ -1264,6 +1240,149 @@ impl NodeRuntime {
         }
     }
 
+    /// Persists a staged `HeightConsensusState` after `record_vote`.
+    /// When `staged` reaches a `Commit` quorum (`finalized_hash.is_some()`), atomically commits
+    /// the finalized block, `LATEST_HEIGHT_KEY`, `LATEST_STATE_ROOT_KEY`, and fresh `next_hstate`
+    /// (plus `watermark` for our own vote) so `CONSENSUS_HEIGHT_STATE_KEY` never stores a
+    /// half-finalized snapshot that fails restart recovery.
+    fn commit_staged_vote_state(
+        &mut self,
+        model: &QuorumModel,
+        staged: HeightConsensusState,
+        own_vote: Option<(SignedConsensusVote, SigningWatermark)>,
+        context: &str,
+    ) -> bool {
+        if staged.finalized_hash.is_some() {
+            return self.commit_staged_finalization(model, &staged, own_vote);
+        }
+        match own_vote {
+            Some((signed_vote, candidate_watermark)) => {
+                self.commit_own_nonfinal_vote(staged, signed_vote, candidate_watermark, context)
+            }
+            None => match save_height_state_and_headers(
+                &mut self.store,
+                &staged,
+                &self.verified_headers,
+            ) {
+                Ok(()) => {
+                    self.hstate = staged;
+                    true
+                }
+                Err(err) => {
+                    self.halt_consensus(format!("{context}: {err}"));
+                    false
+                }
+            },
+        }
+    }
+
+    fn commit_staged_finalization(
+        &mut self,
+        model: &QuorumModel,
+        staged: &HeightConsensusState,
+        own_vote: Option<(SignedConsensusVote, SigningWatermark)>,
+    ) -> bool {
+        let Some(finalized_hash) = staged.finalized_hash else {
+            return false;
+        };
+        let height = staged.height;
+        let key = (height, finalized_hash);
+        let header = self.verified_headers.get(&key).cloned();
+        let commit_qc = staged
+            .round_state
+            .build_quorum_certificate(model, VotePhase::Commit, finalized_hash)
+            .ok();
+        let (Some(header), Some(commit_qc)) = (header, commit_qc) else {
+            // Do not persist a finalized height-state snapshot without its header/block commit.
+            self.broadcast(NetworkMessage::SyncRequest {
+                from_height: self.finalized_height.saturating_add(1),
+                max_blocks: 32,
+            });
+            return false;
+        };
+        let record = FinalizedBlockRecord {
+            height,
+            prev_block_hash: header.prev_block_hash,
+            round: commit_qc.round,
+            header_round: header.header_round,
+            proposer: header.header_proposer,
+            block_hash: finalized_hash,
+            commit_qc,
+        };
+        let wm_ref = own_vote.as_ref().map(|(_, wm)| wm);
+        if !self.finalize_record_atomic(record, wm_ref, true, true) {
+            return false;
+        }
+        if let Some((signed_vote, candidate_watermark)) = own_vote {
+            self.validator
+                .install_signing_watermark(candidate_watermark);
+            self.latest_own_signed_vote = Some(signed_vote.clone());
+            self.broadcast(NetworkMessage::ConsensusVote(signed_vote));
+        }
+        true
+    }
+
+    fn commit_own_nonfinal_vote(
+        &mut self,
+        staged: HeightConsensusState,
+        signed_vote: SignedConsensusVote,
+        candidate_watermark: SigningWatermark,
+        context: &str,
+    ) -> bool {
+        let snapshot_result = staged
+            .to_bytes()
+            .map_err(|err| ValidatorError::PersistenceError(err.to_string()));
+        let watermark_result = bincode::serialize(&candidate_watermark)
+            .map_err(|err| ValidatorError::PersistenceError(err.to_string()));
+        let header_meta_result = serialize_verified_headers(staged.height, &self.verified_headers)
+            .map_err(|err| ValidatorError::PersistenceError(err.to_string()));
+        match (snapshot_result, watermark_result, header_meta_result) {
+            (Ok(snapshot), Ok(watermark), Ok(header_meta)) => {
+                match self.store.apply_batch(vec![
+                    BatchOp::Put {
+                        namespace: StorageNamespace::ValidatorState,
+                        key: CONSENSUS_HEIGHT_STATE_KEY.to_vec(),
+                        value: snapshot,
+                    },
+                    BatchOp::Put {
+                        namespace: StorageNamespace::ValidatorState,
+                        key: VALIDATOR_WATERMARK_KEY.to_vec(),
+                        value: watermark,
+                    },
+                    BatchOp::Put {
+                        namespace: StorageNamespace::ValidatorState,
+                        key: CONSENSUS_HEADER_META_KEY.to_vec(),
+                        value: header_meta,
+                    },
+                ]) {
+                    Ok(()) => {
+                        let key = (
+                            signed_vote.vote.height,
+                            signed_vote.vote.round,
+                            signed_vote.vote.phase,
+                        );
+                        self.hstate = staged;
+                        self.validator
+                            .install_signing_watermark(candidate_watermark);
+                        self.signed_phases.insert(key);
+                        self.latest_own_signed_vote = Some(signed_vote.clone());
+                        self.active_votes.insert(key, signed_vote.clone());
+                        self.broadcast(NetworkMessage::ConsensusVote(signed_vote));
+                        true
+                    }
+                    Err(err) => {
+                        self.halt_consensus(format!("{context}: {err}"));
+                        false
+                    }
+                }
+            }
+            (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                self.halt_consensus(format!("serialize local vote state: {err}"));
+                false
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn commit_finalized_block(
         &mut self,
@@ -1276,8 +1395,28 @@ impl NodeRuntime {
         broadcast_sync: bool,
         halt_on_inconsistency: bool,
     ) {
+        let record = FinalizedBlockRecord {
+            height,
+            prev_block_hash,
+            round: commit_qc.round,
+            header_round,
+            proposer,
+            block_hash,
+            commit_qc,
+        };
+        let _ = self.finalize_record_atomic(record, None, broadcast_sync, halt_on_inconsistency);
+    }
+
+    fn finalize_record_atomic(
+        &mut self,
+        record: FinalizedBlockRecord,
+        watermark: Option<&SigningWatermark>,
+        broadcast_sync: bool,
+        halt_on_inconsistency: bool,
+    ) -> bool {
+        let height = record.height;
         if self.halted_reason.is_some() || height <= self.finalized_height {
-            return;
+            return false;
         }
         let Some(model) = self.model.as_ref() else {
             if halt_on_inconsistency {
@@ -1285,23 +1424,28 @@ impl NodeRuntime {
             } else {
                 self.rejected_invalid_messages += 1;
             }
-            return;
+            return false;
         };
+        let round = record.commit_qc.round;
         if height != self.finalized_height.saturating_add(1)
-            || commit_qc.verify(&self.config.chain_id, model).is_err()
-            || commit_qc.phase != VotePhase::Commit
-            || commit_qc.height != height
-            || commit_qc.block_hash != block_hash
-            || header_round > commit_qc.round
+            || record
+                .commit_qc
+                .verify(&self.config.chain_id, model)
+                .is_err()
+            || record.commit_qc.phase != VotePhase::Commit
+            || record.commit_qc.height != height
+            || record.commit_qc.block_hash != record.block_hash
+            || record.header_round > round
+            || record.round != round
         {
             if halt_on_inconsistency {
                 self.halt_consensus("refusing inconsistent finalized block/QC".into());
             } else {
                 self.rejected_invalid_messages += 1;
             }
-            return;
+            return false;
         }
-        let round = commit_qc.round;
+        let header_round = record.header_round;
         let expected_proposer = match model.select_proposer_round_robin(height, header_round) {
             Ok(address) => address,
             Err(err) => {
@@ -1310,42 +1454,46 @@ impl NodeRuntime {
                 } else {
                     self.rejected_invalid_messages += 1;
                 }
-                return;
+                return false;
             }
         };
         let expected_prev_hash = self.prev_finalized_hash();
-        if proposer != expected_proposer
-            || prev_block_hash != expected_prev_hash
-            || derive_candidate_block_hash(
-                &self.config.chain_id,
-                height,
-                header_round,
-                proposer,
-                prev_block_hash,
-            ) != block_hash
+        let derived_hash = derive_candidate_block_hash(
+            &self.config.chain_id,
+            height,
+            record.header_round,
+            record.proposer,
+            record.prev_block_hash,
+        );
+        if record.proposer != expected_proposer
+            || record.prev_block_hash != expected_prev_hash
+            || derived_hash != record.block_hash
         {
             if halt_on_inconsistency {
                 self.halt_consensus("finalized block hash does not match canonical header".into());
             } else {
                 self.rejected_invalid_messages += 1;
             }
-            return;
+            return false;
         }
-        let record = FinalizedBlockRecord {
-            height,
-            prev_block_hash,
-            round,
-            header_round,
-            proposer,
-            block_hash,
-            commit_qc: commit_qc.clone(),
-        };
         let next_height = height + 1;
         let next_hstate = HeightConsensusState::new(self.config.chain_id.clone(), next_height);
-        if let Err(err) = save_finalized_block(&mut self.store, &record, &next_hstate) {
+        if let Err(err) =
+            save_finalized_block_with_watermark(&mut self.store, &record, &next_hstate, watermark)
+        {
             self.halt_consensus(format!("persist finalized block: {err}"));
-            return;
+            return false;
         }
+        let sync_msg = broadcast_sync.then(|| NetworkMessage::SyncResponse {
+            height,
+            prev_block_hash: record.prev_block_hash,
+            round,
+            header_round: record.header_round,
+            proposer: record.proposer,
+            block_hash: record.block_hash,
+            commit_qc: record.commit_qc.clone(),
+        });
+        let block_hash = record.block_hash;
         self.finalized_blocks.insert(height, record);
         self.finalized_height = height;
         self.last_finalized_at_ms = now_ms();
@@ -1363,16 +1511,8 @@ impl NodeRuntime {
         self.sent_view_changes.retain(|(h, _)| *h >= next_height);
         self.sent_new_views.retain(|(h, _)| *h >= next_height);
         self.active_new_views.retain(|(h, _), _| *h >= next_height);
-        if broadcast_sync {
-            self.broadcast(NetworkMessage::SyncResponse {
-                height,
-                prev_block_hash,
-                round,
-                header_round,
-                proposer,
-                block_hash,
-                commit_qc,
-            });
+        if let Some(msg) = sync_msg {
+            self.broadcast(msg);
         }
 
         info!(
@@ -1383,6 +1523,7 @@ impl NodeRuntime {
             commit_round = round,
             "Finalized block persisted with verified Commit QC."
         );
+        true
     }
 
     fn handle_network_message(&mut self, from_peer: PeerId, msg: NetworkMessage) {
@@ -1693,15 +1834,12 @@ impl NodeRuntime {
                 let mut staged = self.hstate.clone();
                 match staged.record_vote(&model, vote) {
                     Ok(()) => {
-                        if let Err(err) = save_height_state_and_headers(
-                            &mut self.store,
-                            &staged,
-                            &self.verified_headers,
-                        ) {
-                            self.halt_consensus(format!("persist inbound vote state: {err}"));
-                        } else {
-                            self.hstate = staged;
-                        }
+                        self.commit_staged_vote_state(
+                            &model,
+                            staged,
+                            None,
+                            "persist inbound vote state",
+                        );
                     }
                     Err(_) => {
                         self.rejected_invalid_messages += 1;
@@ -3561,5 +3699,110 @@ mod daemon_tests {
             .unwrap()
             .check_message(&newcomer, after_ttl)
             .unwrap();
+    }
+
+    #[test]
+    fn commit_quorum_never_persists_finalized_height_state_snapshot() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate()).collect();
+        let validators: Vec<ValidatorInfo> = keys
+            .iter()
+            .map(|kp| ValidatorInfo {
+                address: kp.public_key().derive_address(),
+                voting_power: 100,
+                active: true,
+            })
+            .collect();
+        let model = QuorumModel::new(validators).unwrap();
+        let proposer = model.select_proposer_round_robin(1, 0).unwrap();
+        let block_hash = derive_candidate_block_hash(&chain_id, 1, 0, proposer, Hash256::ZERO);
+        let (mut runtime, dir) = build_test_runtime(
+            "atomic_commit_snapshot",
+            chain_id.clone(),
+            keys[0].clone(),
+            Some(model.clone()),
+            0,
+        );
+        let header = VerifiedBlockHeader {
+            height: 1,
+            prev_block_hash: Hash256::ZERO,
+            header_round: 0,
+            header_proposer: proposer,
+            block_hash,
+        };
+        runtime.verified_headers.insert((1, block_hash), header);
+
+        for phase in [VotePhase::Prepare, VotePhase::PreCommit] {
+            for kp in &keys[0..3] {
+                let vote = SignedConsensusVote::sign_with(
+                    ConsensusVote {
+                        chain_id: chain_id.clone(),
+                        height: 1,
+                        round: 0,
+                        phase,
+                        block_hash,
+                        voter: kp.public_key().derive_address(),
+                    },
+                    kp,
+                )
+                .unwrap();
+                runtime.handle_network_message(
+                    PeerId("peer-test".into()),
+                    NetworkMessage::ConsensusVote(vote),
+                );
+            }
+        }
+        // First two Commit votes keep height 1 active without finalizing.
+        for kp in &keys[0..2] {
+            let vote = SignedConsensusVote::sign_with(
+                ConsensusVote {
+                    chain_id: chain_id.clone(),
+                    height: 1,
+                    round: 0,
+                    phase: VotePhase::Commit,
+                    block_hash,
+                    voter: kp.public_key().derive_address(),
+                },
+                kp,
+            )
+            .unwrap();
+            runtime.handle_network_message(
+                PeerId("peer-test".into()),
+                NetworkMessage::ConsensusVote(vote),
+            );
+        }
+        assert_eq!(runtime.finalized_height, 0);
+
+        // 3rd Commit vote reaches quorum and MUST atomically persist block 1 + height 2 snapshot.
+        let third = SignedConsensusVote::sign_with(
+            ConsensusVote {
+                chain_id: chain_id.clone(),
+                height: 1,
+                round: 0,
+                phase: VotePhase::Commit,
+                block_hash,
+                voter: keys[2].public_key().derive_address(),
+            },
+            &keys[2],
+        )
+        .unwrap();
+        runtime.handle_network_message(
+            PeerId("peer-test".into()),
+            NetworkMessage::ConsensusVote(third),
+        );
+
+        assert_eq!(runtime.finalized_height, 1);
+        assert_eq!(runtime.hstate.height, 2);
+        assert!(runtime.hstate.finalized_hash.is_none());
+        let stored_height = runtime.store.get_latest_height().unwrap();
+        assert_eq!(stored_height, Some(1));
+        let persisted = ValidatorNode::load_height_state(&runtime.store)
+            .unwrap()
+            .expect("next height snapshot persisted");
+        assert_eq!(persisted.height, 2);
+        assert!(persisted.finalized_hash.is_none());
+        assert!(persisted.validate_persisted(&model).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
