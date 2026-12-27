@@ -376,6 +376,18 @@ mod tests {
     }
 
     #[test]
+    fn different_snapshot_paths_have_independent_locks() {
+        let root = unique_dir("independent_locks");
+        fs::create_dir_all(&root).unwrap();
+        let first = SecureSnapshotPath::open(&root.join("first.stg")).unwrap();
+        let second = SecureSnapshotPath::open(&root.join("second.stg")).unwrap();
+        assert!(first.open_snapshot().unwrap().is_none());
+        assert!(second.open_snapshot().unwrap().is_none());
+        drop((first, second));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn rejects_symlinked_parent_directory() {
         let root = unique_dir("parent_link");
         let real = root.join("real");
@@ -417,7 +429,9 @@ mod tests {
         secure.replace_snapshot(b"anchored").unwrap();
 
         assert_eq!(fs::read(moved.join("node.stg")).unwrap(), b"anchored");
+        assert!(moved.join(".node.stg.lock").is_file());
         assert!(!outside.join("node.stg").exists());
+        assert!(!outside.join(".node.stg.lock").exists());
 
         fs::remove_file(&parent).unwrap();
         fs::remove_dir_all(&root).unwrap();
