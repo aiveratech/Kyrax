@@ -18,7 +18,7 @@ use std::io::Read;
 #[cfg(not(unix))]
 use std::io::Write;
 use std::path::Path;
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 use std::path::PathBuf;
 #[cfg(not(unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +29,7 @@ mod secure_fs;
 use secure_fs::SecureSnapshotPath;
 use thiserror::Error;
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub const LATEST_HEIGHT_KEY: &[u8] = b"meta:latest_height";
@@ -209,6 +209,7 @@ impl AtomicFileStorage {
 
         let Some(file) = file else {
             return Ok(Self {
+                #[cfg(not(unix))]
                 path,
                 entries: BTreeMap::new(),
                 #[cfg(unix)]
