@@ -1,6 +1,6 @@
 # P4 — Single-Writer Storage Lock Design
 
-Status: IMPLEMENTED ON P4 BRANCH / CI VALIDATION PENDING
+Status: IMPLEMENTED ON P4 BRANCH / NEW TESTS ADDED — CI VALIDATION PENDING
 
 Target branch: `security/p4-single-writer-lock`
 Base: P3 commit `52b7a74c94b85ab1c36b60f3c2abd2e8b5295e21`
@@ -46,10 +46,10 @@ The current non-Unix path-based fallback has no equivalent lock guarantee. Do no
 3. After the first instance is dropped, a second open succeeds and sees the first instance's committed data.
 4. Separate OS processes contend for the same lock (not just threads).
 5. Lock path symlink is rejected without following it.
-6. Lock path FIFO/directory is rejected without blocking; device-node behavior is not covered by an automated test yet.
+6. Lock path FIFO/directory is rejected without blocking; Linux character-device lock paths are rejected when the test environment permits creating device nodes (the test skips only when the OS denies mknod).
 7. A parent-directory path replacement does not redirect lock or snapshot operations.
 8. Lock contention does not mutate snapshot bytes (regression test added).
-9. Child-process termination releases the OS lock; stale lock files remain reusable (cross-process test added).
+9. Normal child-process exit releases the OS lock; a separate SIGKILL test verifies forced process termination releases the OS lock and leaves the stable lock file reusable.
 10. Different snapshot paths in the same directory can be opened independently.
 
 ## Review boundaries
