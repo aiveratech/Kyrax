@@ -1,6 +1,6 @@
 # P4 — Single-Writer Storage Lock Design
 
-Status: DESIGN / NOT IMPLEMENTED
+Status: IMPLEMENTED ON P4 BRANCH / CI VALIDATION PENDING
 
 Target branch: `security/p4-single-writer-lock`
 Base: P3 commit `52b7a74c94b85ab1c36b60f3c2abd2e8b5295e21`
@@ -18,7 +18,14 @@ Base: P3 commit `52b7a74c94b85ab1c36b60f3c2abd2e8b5295e21`
 - Keep lock acquisition and all snapshot path operations anchored to the already-open parent directory descriptor on Unix.
 - Do not change storage serialization, checksum format, cryptographic primitives, or consensus behavior.
 
-## Unix implementation direction
+## Unix implementation
+
+- `SecureSnapshotPath::open` opens a stable sibling lock file relative to the retained parent directory descriptor before any snapshot read.
+- The lock is acquired using non-blocking exclusive `flock`; the descriptor remains owned by `SecureSnapshotPath` and the lock inode is never unlinked.
+- Symlink, non-regular, wrong-owner, and group/other-accessible lock files are rejected.
+- The non-Unix fallback remains unlocked; no cross-platform guarantee is claimed.
+
+## Original Unix implementation direction
 
 - Derive a stable sibling lock filename from the snapshot filename (for example, `.snapshot.stg.lock`).
 - Open it relative to the retained parent directory descriptor with `openat`, `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC`, and restrictive mode `0600`.
@@ -39,10 +46,10 @@ The current non-Unix path-based fallback has no equivalent lock guarantee. Do no
 3. After the first instance is dropped, a second open succeeds and sees the first instance's committed data.
 4. Separate OS processes contend for the same lock (not just threads).
 5. Lock path symlink is rejected without following it.
-6. Lock path FIFO/device/directory is rejected without blocking.
+6. Lock path FIFO/directory is rejected without blocking; device-node behavior is not covered by an automated test yet.
 7. A parent-directory path replacement does not redirect lock or snapshot operations.
-8. Lock contention does not mutate snapshot bytes.
-9. Process termination releases the OS lock; stale lock files remain harmless and reusable.
+8. Lock contention does not mutate snapshot bytes (regression test added).
+9. Child-process termination releases the OS lock; stale lock files remain reusable (cross-process test added).
 10. Different snapshot paths in the same directory can be opened independently.
 
 ## Review boundaries
@@ -57,4 +64,4 @@ The current non-Unix path-based fallback has no equivalent lock guarantee. Do no
 
 ## Acceptance gate
 
-No P4 completion claim until formatting, Clippy, storage unit tests, multi-process contention tests, full workspace tests, and the existing multi-validator/devnet CI suite pass on the P4 head commit.
+No P4 completion claim until formatting, Clippy, storage unit tests, multi-process contention tests, full workspace tests, and the existing multi-validator/devnet CI suite pass on the final P4 head commit.
