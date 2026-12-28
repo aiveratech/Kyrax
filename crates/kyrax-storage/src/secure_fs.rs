@@ -337,6 +337,41 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_character_device_lock_path_when_device_nodes_are_available() {
+        let root = unique_dir("lock_device");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let lock_path = root.join(".node.stg.lock");
+        let lock_c = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        let device = unsafe { libc::makedev(1, 3) };
+        let result = unsafe {
+            libc::mknod(
+                lock_c.as_ptr(),
+                libc::S_IFCHR | 0o600,
+                device,
+            )
+        };
+
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EPERM) | Some(libc::EACCES) | Some(libc::ENOSYS)
+            ) {
+                fs::remove_dir_all(&root).unwrap();
+                return;
+            }
+            panic!("mknod failed unexpectedly: {error}");
+        }
+
+        let error = SecureSnapshotPath::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn rejects_directory_lock_path() {
         let root = unique_dir("lock_directory");
@@ -411,6 +446,47 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(status.success());
         let reopened = SecureSnapshotPath::open(&path).unwrap();
+        drop(reopened);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+
+    #[test]
+    fn forced_child_termination_releases_lock() {
+        use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let root = unique_dir("forced_child_termination");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let ready = root.join("child.ready");
+        let executable = std::env::current_exe().unwrap();
+        let mut child = Command::new(executable)
+            .arg("--exact")
+            .arg("secure_fs::tests::child_process_holds_lock")
+            .arg("--nocapture")
+            .env("KYRAX_LOCK_CHILD_PATH", &path)
+            .env("KYRAX_LOCK_CHILD_READY", &ready)
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("lock child exited before acquiring lock: {status}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "child process did not acquire lock in time");
+
+        let kill_result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+        assert_eq!(kill_result, 0, "failed to send SIGKILL to lock child");
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "SIGKILLed child unexpectedly succeeded");
+
+        let reopened = SecureSnapshotPath::open(&path)
+            .expect("OS must release flock after forced process termination");
         drop(reopened);
         fs::remove_dir_all(&root).unwrap();
     }
