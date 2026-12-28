@@ -198,7 +198,6 @@ impl SecureSnapshotPath {
 }
 
 fn acquire_snapshot_lock(parent_fd: i32, snapshot_name: &OsStr) -> io::Result<File> {
-    use std::os::unix::ffi::OsStringExt;
     let mut lock_bytes = b".".to_vec();
     lock_bytes.extend_from_slice(snapshot_name.as_bytes());
     lock_bytes.extend_from_slice(b".lock");
@@ -272,6 +271,7 @@ fn c_string(value: &OsStr) -> io::Result<CString> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Read;
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
