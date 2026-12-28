@@ -217,7 +217,10 @@ fn acquire_snapshot_lock(parent_fd: i32, snapshot_name: &OsStr) -> io::Result<Fi
     let file = unsafe { File::from_raw_fd(fd) };
     let metadata = file.metadata()?;
     if !metadata.file_type().is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "storage lock path is not a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "storage lock path is not a regular file",
+        ));
     }
     use std::os::unix::fs::MetadataExt;
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
@@ -227,7 +230,10 @@ fn acquire_snapshot_lock(parent_fd: i32, snapshot_name: &OsStr) -> io::Result<Fi
     if result < 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::WouldBlock {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "snapshot is already open by another storage writer"));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "snapshot is already open by another storage writer",
+            ));
         }
         return Err(error);
     }
@@ -295,7 +301,12 @@ mod tests {
         drop(first);
         let second = SecureSnapshotPath::open(&path).unwrap();
         let mut bytes = Vec::new();
-        second.open_snapshot().unwrap().unwrap().read_to_end(&mut bytes).unwrap();
+        second
+            .open_snapshot()
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
         assert_eq!(bytes, b"locked-state");
         drop(second);
         fs::remove_dir_all(&root).unwrap();
@@ -342,7 +353,9 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let path = root.join("node.stg");
         let first = SecureSnapshotPath::open(&path).unwrap();
-        first.replace_snapshot(b"committed-before-contention").unwrap();
+        first
+            .replace_snapshot(b"committed-before-contention")
+            .unwrap();
         let before = fs::read(&path).unwrap();
 
         let error = SecureSnapshotPath::open(&path).err().unwrap();
