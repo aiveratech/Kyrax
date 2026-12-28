@@ -327,6 +327,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_directory_lock_path() {
+        let root = unique_dir("lock_directory");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        fs::create_dir(root.join(".node.stg.lock")).unwrap();
+        assert!(SecureSnapshotPath::open(&path).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lock_contention_does_not_change_snapshot_bytes() {
+        let root = unique_dir("lock_no_mutation");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let first = SecureSnapshotPath::open(&path).unwrap();
+        first.replace_snapshot(b"committed-before-contention").unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let error = SecureSnapshotPath::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        drop(first);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn child_process_holds_lock() {
         let Ok(path) = std::env::var("KYRAX_LOCK_CHILD_PATH") else {
             return;
