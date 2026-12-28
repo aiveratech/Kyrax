@@ -28,9 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(std::io::Error::last_os_error().into());
     }
     if child == 0 {
-        let get_rejected = store
-            .get(StorageNamespace::Metadata, b"before")
-            .is_err();
+        let get_rejected = store.get(StorageNamespace::Metadata, b"before").is_err();
         let write_rejected = store
             .apply_batch(vec![BatchOp::Put {
                 namespace: StorageNamespace::Metadata,
