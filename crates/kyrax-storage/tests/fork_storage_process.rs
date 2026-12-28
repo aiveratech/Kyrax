@@ -5,7 +5,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let dir = std::env::temp_dir().join(format!("kyrax_fork_process_{}_{}", std::process::id(), nonce));
+    let dir = std::env::temp_dir().join(format!(
+        "kyrax_fork_process_{}_{}",
+        std::process::id(),
+        nonce
+    ));
     fs::create_dir(&dir)?;
     let path = dir.join("snapshot.stg");
 
@@ -24,18 +28,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(std::io::Error::last_os_error().into());
     }
     if child == 0 {
-        let get_rejected = matches!(
-            store.get(StorageNamespace::Metadata, b"before"),
-            Err(_)
-        );
-        let write_rejected = matches!(
-            store.apply_batch(vec![BatchOp::Put {
+        let get_rejected = store
+            .get(StorageNamespace::Metadata, b"before")
+            .is_err();
+        let write_rejected = store
+            .apply_batch(vec![BatchOp::Put {
                 namespace: StorageNamespace::Metadata,
                 key: b"after".to_vec(),
                 value: b"must-not-commit".to_vec(),
-            }]),
-            Err(_)
-        );
+            }])
+            .is_err();
         unsafe { libc::_exit(if get_rejected && write_rejected { 0 } else { 1 }) };
     }
 
@@ -45,7 +47,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(std::io::Error::last_os_error().into());
     }
     let exited_successfully = status & 0x7f == 0 && (status >> 8) & 0xff == 0;
-    assert!(exited_successfully, "forked child did not reject inherited storage operations");
+    assert!(
+        exited_successfully,
+        "forked child did not reject inherited storage operations"
+    );
 
     assert_eq!(fs::read(&path)?, before, "child modified snapshot bytes");
     assert_eq!(
