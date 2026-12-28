@@ -337,7 +337,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-
     #[cfg(target_os = "linux")]
     #[test]
     fn rejects_character_device_lock_path_when_device_nodes_are_available() {
@@ -346,13 +345,9 @@ mod tests {
         let path = root.join("node.stg");
         let lock_path = root.join(".node.stg.lock");
         let lock_c = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
-        let device = unsafe { libc::makedev(1, 3) };
+        let device = libc::makedev(1, 3);
         let result = unsafe {
-            libc::mknod(
-                lock_c.as_ptr(),
-                libc::S_IFCHR | 0o600,
-                device,
-            )
+            libc::mknod(lock_c.as_ptr(), libc::S_IFCHR | 0o600, device)
         };
 
         if result < 0 {
@@ -449,7 +444,6 @@ mod tests {
         drop(reopened);
         fs::remove_dir_all(&root).unwrap();
     }
-
 
     #[test]
     fn forced_child_termination_releases_lock() {
