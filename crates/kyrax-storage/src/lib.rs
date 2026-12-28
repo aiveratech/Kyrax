@@ -149,6 +149,8 @@ pub struct AtomicFileStorage {
     #[cfg(not(unix))]
     path: PathBuf,
     entries: SnapshotEntries,
+    // A storage handle inherited through fork must not be used by the child process.
+    owner_pid: u32,
     #[cfg(unix)]
     secure_path: SecureSnapshotPath,
 }
@@ -171,6 +173,16 @@ fn create_temp_snapshot_file(path: &Path) -> Result<File, StorageError> {
 }
 
 impl AtomicFileStorage {
+    fn ensure_process_owner(&self) -> Result<(), StorageError> {
+        if self.owner_pid != std::process::id() {
+            return Err(StorageError::Io(
+                "storage handle cannot be used after fork; reopen it in the child process"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Opens an existing snapshot file (failing closed on corruption) or creates an empty store.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
@@ -212,6 +224,7 @@ impl AtomicFileStorage {
                 #[cfg(not(unix))]
                 path,
                 entries: BTreeMap::new(),
+                owner_pid: std::process::id(),
                 #[cfg(unix)]
                 secure_path,
             });
@@ -244,6 +257,7 @@ impl AtomicFileStorage {
             #[cfg(not(unix))]
             path,
             entries,
+            owner_pid: std::process::id(),
             #[cfg(unix)]
             secure_path,
         })
@@ -304,10 +318,12 @@ impl AtomicFileStorage {
 
 impl StorageBackend for AtomicFileStorage {
     fn get(&self, ns: StorageNamespace, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.ensure_process_owner()?;
         Ok(self.entries.get(&(ns, key.to_vec())).cloned())
     }
 
     fn apply_batch(&mut self, ops: Vec<BatchOp>) -> Result<(), StorageError> {
+        self.ensure_process_owner()?;
         // Apply to a staged clone so failed disk flush never corrupts in-memory state
         let mut staged = self.entries.clone();
         for op in ops {
@@ -402,6 +418,44 @@ mod tests {
                 .unwrap(),
             Some(vec![0x9a; 32])
         );
+    }
+
+    #[test]
+    fn atomic_file_storage_rejects_inherited_process_owner() {
+        let path = unique_temp_path("fork_owner_guard");
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: b"before".to_vec(),
+                value: b"committed".to_vec(),
+            }])
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+
+        // Simulate the PID mismatch that a forked child observes on the inherited handle.
+        store.owner_pid = std::process::id().wrapping_add(1);
+        assert!(matches!(
+            store.get(StorageNamespace::Metadata, b"before"),
+            Err(StorageError::Io(message)) if message.contains("after fork")
+        ));
+        assert!(matches!(
+            store.apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: b"after".to_vec(),
+                value: b"must-not-commit".to_vec(),
+            }]),
+            Err(StorageError::Io(message)) if message.contains("after fork")
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+        #[cfg(unix)]
+        let _ = fs::remove_file(path.parent().unwrap().join(format!(
+            ".{}.lock",
+            path.file_name().unwrap().to_string_lossy()
+        )));
     }
 
     #[test]

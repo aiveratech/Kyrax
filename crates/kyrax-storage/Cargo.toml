@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "Pluggable key-value storage abstraction with atomic batch commits for KYRAX."
 
+[[test]]
+name = "fork_storage_process"
+path = "tests/fork_storage_process.rs"
+harness = false
+
 [dependencies]
 bincode.workspace = true
 libc = "0.2"

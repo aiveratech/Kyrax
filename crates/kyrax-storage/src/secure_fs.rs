@@ -19,6 +19,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct SecureSnapshotPath {
     parent: OwnedFd,
     file_name: OsString,
+    // Keep the advisory lock's open file description alive for this storage owner's lifetime.
+    _lock: File,
 }
 
 impl SecureSnapshotPath {
@@ -98,9 +100,14 @@ impl SecureSnapshotPath {
             current = next;
         }
 
+        // Lock acquisition must precede every snapshot read. The descriptor remains
+        // owned by this object, and the stable lock inode is intentionally never unlinked.
+        let lock = acquire_snapshot_lock(current.as_raw_fd(), &file_name)?;
+
         Ok(Self {
             parent: current,
             file_name,
+            _lock: lock,
         })
     }
 
@@ -190,6 +197,49 @@ impl SecureSnapshotPath {
     }
 }
 
+fn acquire_snapshot_lock(parent_fd: i32, snapshot_name: &OsStr) -> io::Result<File> {
+    let mut lock_bytes = b".".to_vec();
+    lock_bytes.extend_from_slice(snapshot_name.as_bytes());
+    lock_bytes.extend_from_slice(b".lock");
+    let lock_name = CString::new(lock_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid lock file name"))?;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            lock_name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "storage lock path is not a regular file",
+        ));
+    }
+    use std::os::unix::fs::MetadataExt;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "storage lock file must be owned by the current user and have no group/other permissions"));
+    }
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "snapshot is already open by another storage writer",
+            ));
+        }
+        return Err(error);
+    }
+    Ok(file)
+}
+
 fn duplicate_fd(fd: i32) -> io::Result<i32> {
     let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duplicated < 0 {
@@ -227,6 +277,7 @@ fn c_string(value: &OsStr) -> io::Result<CString> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Read;
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -236,6 +287,212 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("kyrax_secure_{label}_{nonce}"))
+    }
+
+    #[test]
+    fn exclusive_lock_rejects_second_open_and_releases_on_drop() {
+        let root = unique_dir("exclusive_lock");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let first = SecureSnapshotPath::open(&path).unwrap();
+        let error = SecureSnapshotPath::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        first.replace_snapshot(b"locked-state").unwrap();
+        drop(first);
+        let second = SecureSnapshotPath::open(&path).unwrap();
+        let mut bytes = Vec::new();
+        second
+            .open_snapshot()
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"locked-state");
+        drop(second);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_symlinked_lock_file() {
+        let root = unique_dir("lock_symlink");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let target = root.join("target");
+        fs::write(&target, b"unchanged").unwrap();
+        symlink(&target, root.join(".node.stg.lock")).unwrap();
+        assert!(SecureSnapshotPath::open(&path).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_fifo_lock_without_blocking() {
+        let root = unique_dir("lock_fifo");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let lock_path = root.join(".node.stg.lock");
+        let lock_c = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(lock_c.as_ptr(), 0o600) }, 0);
+        assert!(SecureSnapshotPath::open(&path).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_character_device_lock_path_when_device_nodes_are_available() {
+        let root = unique_dir("lock_device");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let lock_path = root.join(".node.stg.lock");
+        let lock_c = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        let device = libc::makedev(1, 3);
+        let result = unsafe { libc::mknod(lock_c.as_ptr(), libc::S_IFCHR | 0o600, device) };
+
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EPERM) | Some(libc::EACCES) | Some(libc::ENOSYS)
+            ) {
+                fs::remove_dir_all(&root).unwrap();
+                return;
+            }
+            panic!("mknod failed unexpectedly: {error}");
+        }
+
+        let error = SecureSnapshotPath::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_directory_lock_path() {
+        let root = unique_dir("lock_directory");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        fs::create_dir(root.join(".node.stg.lock")).unwrap();
+        assert!(SecureSnapshotPath::open(&path).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lock_contention_does_not_change_snapshot_bytes() {
+        let root = unique_dir("lock_no_mutation");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let first = SecureSnapshotPath::open(&path).unwrap();
+        first
+            .replace_snapshot(b"committed-before-contention")
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let error = SecureSnapshotPath::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        drop(first);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn child_process_holds_lock() {
+        let Ok(path) = std::env::var("KYRAX_LOCK_CHILD_PATH") else {
+            return;
+        };
+        let path = Path::new(&path);
+        let _lock = SecureSnapshotPath::open(path).unwrap();
+        let ready = std::env::var("KYRAX_LOCK_CHILD_READY").unwrap();
+        fs::write(ready, b"ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+
+    #[test]
+    fn separate_processes_contend_for_same_lock() {
+        use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let root = unique_dir("process_lock");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let ready = root.join("child.ready");
+        let executable = std::env::current_exe().unwrap();
+        let mut child = Command::new(executable)
+            .arg("--exact")
+            .arg("secure_fs::tests::child_process_holds_lock")
+            .arg("--nocapture")
+            .env("KYRAX_LOCK_CHILD_PATH", &path)
+            .env("KYRAX_LOCK_CHILD_READY", &ready)
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("lock child exited before acquiring lock: {status}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "child process did not acquire lock in time");
+        let error = SecureSnapshotPath::open(&path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        let reopened = SecureSnapshotPath::open(&path).unwrap();
+        drop(reopened);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn forced_child_termination_releases_lock() {
+        use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let root = unique_dir("forced_child_termination");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("node.stg");
+        let ready = root.join("child.ready");
+        let executable = std::env::current_exe().unwrap();
+        let mut child = Command::new(executable)
+            .arg("--exact")
+            .arg("secure_fs::tests::child_process_holds_lock")
+            .arg("--nocapture")
+            .env("KYRAX_LOCK_CHILD_PATH", &path)
+            .env("KYRAX_LOCK_CHILD_READY", &ready)
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("lock child exited before acquiring lock: {status}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "child process did not acquire lock in time");
+
+        let kill_result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+        assert_eq!(kill_result, 0, "failed to send SIGKILL to lock child");
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "SIGKILLed child unexpectedly succeeded");
+
+        let reopened = SecureSnapshotPath::open(&path)
+            .expect("OS must release flock after forced process termination");
+        drop(reopened);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn different_snapshot_paths_have_independent_locks() {
+        let root = unique_dir("independent_locks");
+        fs::create_dir_all(&root).unwrap();
+        let first = SecureSnapshotPath::open(&root.join("first.stg")).unwrap();
+        let second = SecureSnapshotPath::open(&root.join("second.stg")).unwrap();
+        assert!(first.open_snapshot().unwrap().is_none());
+        assert!(second.open_snapshot().unwrap().is_none());
+        drop((first, second));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -280,7 +537,9 @@ mod tests {
         secure.replace_snapshot(b"anchored").unwrap();
 
         assert_eq!(fs::read(moved.join("node.stg")).unwrap(), b"anchored");
+        assert!(moved.join(".node.stg.lock").is_file());
         assert!(!outside.join("node.stg").exists());
+        assert!(!outside.join(".node.stg.lock").exists());
 
         fs::remove_file(&parent).unwrap();
         fs::remove_dir_all(&root).unwrap();
