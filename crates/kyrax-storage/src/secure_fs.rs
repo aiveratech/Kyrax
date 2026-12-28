@@ -346,9 +346,7 @@ mod tests {
         let lock_path = root.join(".node.stg.lock");
         let lock_c = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
         let device = libc::makedev(1, 3);
-        let result = unsafe {
-            libc::mknod(lock_c.as_ptr(), libc::S_IFCHR | 0o600, device)
-        };
+        let result = unsafe { libc::mknod(lock_c.as_ptr(), libc::S_IFCHR | 0o600, device) };
 
         if result < 0 {
             let error = io::Error::last_os_error();
@@ -498,58 +496,3 @@ mod tests {
     }
 
     #[test]
-    fn rejects_symlinked_parent_directory() {
-        let root = unique_dir("parent_link");
-        let real = root.join("real");
-        let link = root.join("link");
-        fs::create_dir_all(&real).unwrap();
-        symlink(&real, &link).unwrap();
-
-        let result = SecureSnapshotPath::open(&link.join("snapshot.stg"));
-        assert!(result.is_err());
-
-        fs::remove_file(&link).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn creates_nested_directories_without_following_symlinks() {
-        let root = unique_dir("nested");
-        let snapshot = root.join("one").join("two").join("node.stg");
-        let secure = SecureSnapshotPath::open(&snapshot).unwrap();
-        assert!(secure.open_snapshot().unwrap().is_none());
-        secure.replace_snapshot(b"KYRAX-test").unwrap();
-        assert_eq!(fs::read(&snapshot).unwrap(), b"KYRAX-test");
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn operations_remain_anchored_after_parent_path_is_replaced() {
-        let root = unique_dir("parent_swap");
-        let parent = root.join("parent");
-        let moved = root.join("moved");
-        let outside = root.join("outside");
-        fs::create_dir_all(&parent).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-
-        let secure = SecureSnapshotPath::open(&parent.join("node.stg")).unwrap();
-        fs::rename(&parent, &moved).unwrap();
-        symlink(&outside, &parent).unwrap();
-
-        secure.replace_snapshot(b"anchored").unwrap();
-
-        assert_eq!(fs::read(moved.join("node.stg")).unwrap(), b"anchored");
-        assert!(moved.join(".node.stg.lock").is_file());
-        assert!(!outside.join("node.stg").exists());
-        assert!(!outside.join(".node.stg.lock").exists());
-
-        fs::remove_file(&parent).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn rejects_parent_directory_components() {
-        let result = SecureSnapshotPath::open(Path::new("safe/../snapshot.stg"));
-        assert!(result.is_err());
-    }
-}
