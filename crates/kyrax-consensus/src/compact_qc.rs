@@ -36,8 +36,8 @@ pub struct SignerBitmap {
 impl SignerBitmap {
     /// Creates an empty bitmap covering `validator_count` active validators.
     pub fn empty(validator_count: usize) -> Result<Self, ConsensusError> {
-        let count_u32 = u32::try_from(validator_count)
-            .map_err(|_| ConsensusError::VotingPowerOverflow)?;
+        let count_u32 =
+            u32::try_from(validator_count).map_err(|_| ConsensusError::VotingPowerOverflow)?;
         let byte_len = validator_count.div_ceil(8);
         Ok(Self {
             validator_count: count_u32,
@@ -140,7 +140,10 @@ impl<'de> Deserialize<'de> for AggregatedBlsSignature {
                         .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
                 }
                 if seq.next_element::<u8>()?.is_some() {
-                    return Err(serde::de::Error::invalid_length(BLS_SIG_MIN_SIG_LEN + 1, &self));
+                    return Err(serde::de::Error::invalid_length(
+                        BLS_SIG_MIN_SIG_LEN + 1,
+                        &self,
+                    ));
                 }
                 Ok(AggregatedBlsSignature(out))
             }
@@ -410,7 +413,10 @@ impl BlsVerifier for RegistryBlsVerifier {
             if !seen.insert(*addr) {
                 return Err(ConsensusError::DuplicateVoteInCertificate);
             }
-            let pk = self.keys.get(addr).ok_or(ConsensusError::UnknownValidator)?;
+            let pk = self
+                .keys
+                .get(addr)
+                .ok_or(ConsensusError::UnknownValidator)?;
             pks.push(*pk);
         }
         let bls_sig = kyrax_cryptography::bls::BlsSignature(agg_sig.0);
