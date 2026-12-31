@@ -167,7 +167,9 @@ impl AtomicFileStorage {
         };
         #[cfg(unix)]
         if meta.file_type().is_symlink() {
-            return Err(StorageError::Io("storage path must not be a symlink".into()));
+            return Err(StorageError::Io(
+                "storage path must not be a symlink".into(),
+            ));
         }
 
         let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
@@ -177,7 +179,9 @@ impl AtomicFileStorage {
         }
 
         let file = File::open(&path).map_err(|e| StorageError::Io(e.to_string()))?;
-        let file_meta = file.metadata().map_err(|e| StorageError::Io(e.to_string()))?;
+        let file_meta = file
+            .metadata()
+            .map_err(|e| StorageError::Io(e.to_string()))?;
         if file_meta.len() > max_file_len {
             return Err(StorageError::Corruption);
         }
@@ -455,7 +459,10 @@ mod tests {
             }])
             .unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(matches!(AtomicFileStorage::open(&link), Err(StorageError::Io(_))));
+        assert!(matches!(
+            AtomicFileStorage::open(&link),
+            Err(StorageError::Io(_))
+        ));
 
         let _ = fs::remove_file(&link);
         let _ = fs::remove_file(&target);
