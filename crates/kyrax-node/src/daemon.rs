@@ -3996,11 +3996,17 @@ mod daemon_tests {
                 runtime.hstate.record_vote(&model, vote).unwrap();
             }
         }
-        assert_eq!(runtime.hstate.round_state.precommitted_hash, Some(block_hash));
+        assert_eq!(
+            runtime.hstate.round_state.precommitted_hash,
+            Some(block_hash)
+        );
         assert!(!runtime.verified_headers.contains_key(&(1, block_hash)));
 
         runtime.progress_consensus();
-        assert_ne!(runtime.validator.watermark().last_phase, Some(VotePhase::Commit));
+        assert_ne!(
+            runtime.validator.watermark().last_phase,
+            Some(VotePhase::Commit)
+        );
         assert_eq!(
             runtime
                 .hstate
@@ -4053,7 +4059,10 @@ mod daemon_tests {
             status.finalized_blocks.first().map(|b| b.height),
             Some(total - MAX_RPC_BLOCKS_RETURNED as BlockHeight + 1)
         );
-        assert_eq!(status.finalized_blocks.last().map(|b| b.height), Some(total));
+        assert_eq!(
+            status.finalized_blocks.last().map(|b| b.height),
+            Some(total)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
