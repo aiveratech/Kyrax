@@ -39,6 +39,7 @@ pub struct BlockExecutionSummary {
 #[derive(Clone, Debug, Default)]
 pub struct DeterministicState {
     pub chain_id: Option<ChainId>,
+    pub fee_collector: Option<Address>,
     pub accounts: BTreeMap<Address, AccountState>,
 }
 
@@ -46,6 +47,15 @@ impl DeterministicState {
     pub fn with_chain_id(chain_id: ChainId) -> Self {
         Self {
             chain_id: Some(chain_id),
+            fee_collector: None,
+            accounts: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_chain_id_and_fee_collector(chain_id: ChainId, fee_collector: Address) -> Self {
+        Self {
+            chain_id: Some(chain_id),
+            fee_collector: Some(fee_collector),
             accounts: BTreeMap::new(),
         }
     }
@@ -101,6 +111,27 @@ impl DeterministicState {
                 .ok_or(ExecutionError::ArithmeticOverflow)?
         };
 
+        // Pre-check optional fee collector addition before mutating any account
+        let fee_collector_after = if let Some(collector) = self.fee_collector {
+            if tx.payload.fee_unit == 0 {
+                None
+            } else {
+                let base = if collector == tx.payload.recipient {
+                    recipient_after
+                } else if collector == tx.payload.sender {
+                    sender_balance - total_debit
+                } else {
+                    self.accounts.get(&collector).map_or(0, |a| a.balance)
+                };
+                let updated = base
+                    .checked_add(tx.payload.fee_unit)
+                    .ok_or(ExecutionError::ArithmeticOverflow)?;
+                Some((collector, updated))
+            }
+        } else {
+            None
+        };
+
         // Commit sender debit and nonce increment
         let sender_mut = self.accounts.entry(tx.payload.sender).or_default();
         sender_mut.balance = sender_balance - total_debit;
@@ -109,6 +140,12 @@ impl DeterministicState {
         // Commit recipient credit
         let recipient_mut = self.accounts.entry(tx.payload.recipient).or_default();
         recipient_mut.balance = recipient_after;
+
+        // Commit fee collector credit when configured
+        if let Some((collector, updated)) = fee_collector_after {
+            let collector_mut = self.accounts.entry(collector).or_default();
+            collector_mut.balance = updated;
+        }
 
         Ok(())
     }
@@ -150,16 +187,39 @@ impl DeterministicState {
         }
     }
 
-    /// Computes a deterministic commitment over the sorted account map.
-    /// NOTE: Production state trie (SMT vs MPT vs Verkle) is evaluated under ADR-0005.
+    /// Computes a deterministic domain-separated binary Merkle commitment over sorted accounts
+    /// with non-duplicating odd-node promotion and account-count binding.
+    /// NOTE: Persistent Sparse Merkle Tree (SMT/JMT) storage remains tracked under ADR-0005.
     pub fn state_root(&self) -> Hash256 {
-        let mut buffer = Vec::new();
-        for (addr, acct) in &self.accounts {
-            buffer.extend_from_slice(addr.as_bytes());
-            buffer.extend_from_slice(&acct.balance.to_le_bytes());
-            buffer.extend_from_slice(&acct.nonce.to_le_bytes());
+        if self.accounts.is_empty() {
+            return sha256_domain(b"KYRAX_STATE_ROOT_EMPTY_V2", &[]);
         }
-        sha256_domain(b"KYRAX_STATE_ROOT_PROTO_V1", &buffer)
+        let mut level: Vec<Hash256> = Vec::with_capacity(self.accounts.len());
+        for (addr, acct) in &self.accounts {
+            let mut leaf_buf = [0u8; 64];
+            leaf_buf[..32].copy_from_slice(addr.as_bytes());
+            leaf_buf[32..48].copy_from_slice(&acct.balance.to_le_bytes());
+            leaf_buf[48..56].copy_from_slice(&acct.nonce.to_le_bytes());
+            level.push(sha256_domain(b"KYRAX_STATE_LEAF_V2", &leaf_buf));
+        }
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            for pair in level.chunks(2) {
+                if pair.len() == 2 {
+                    let mut combined = [0u8; 64];
+                    combined[..32].copy_from_slice(pair[0].as_bytes());
+                    combined[32..].copy_from_slice(pair[1].as_bytes());
+                    next.push(sha256_domain(b"KYRAX_STATE_NODE_V2", &combined));
+                } else {
+                    next.push(pair[0]);
+                }
+            }
+            level = next;
+        }
+        let mut root_buf = [0u8; 40];
+        root_buf[..32].copy_from_slice(level[0].as_bytes());
+        root_buf[32..].copy_from_slice(&(self.accounts.len() as u64).to_le_bytes());
+        sha256_domain(b"KYRAX_STATE_ROOT_V2", &root_buf)
     }
 }
 
@@ -418,5 +478,28 @@ mod tests {
         );
         assert_eq!(state.accounts, before.accounts);
         assert_eq!(state.state_root(), before.state_root());
+    }
+
+    #[test]
+    fn fee_collector_conserves_total_supply() {
+        let alice = KeyPair::generate();
+        let bob = KeyPair::generate();
+        let treasury = KeyPair::generate().public_key().derive_address();
+        let alice_addr = alice.public_key().derive_address();
+        let bob_addr = bob.public_key().derive_address();
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let mut state = DeterministicState::with_chain_id_and_fee_collector(chain_id, treasury);
+        state.accounts.insert(
+            alice_addr,
+            AccountState {
+                balance: 1_000,
+                nonce: 0,
+            },
+        );
+        let tx = make_signed_tx(&alice, bob_addr, 300, 15, 0);
+        assert!(state.apply_transaction(&tx).is_ok());
+        assert_eq!(state.accounts.get(&alice_addr).unwrap().balance, 685);
+        assert_eq!(state.accounts.get(&bob_addr).unwrap().balance, 300);
+        assert_eq!(state.accounts.get(&treasury).unwrap().balance, 15);
     }
 }

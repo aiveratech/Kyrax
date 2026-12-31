@@ -19,8 +19,13 @@ fn main() {
     let init_keys_only = std::env::args().any(|arg| arg == "--init-keys-only");
 
     let node_id = std::env::var("KYRAX_NODE_ID").unwrap_or_else(|_| "kyrax-dev-node-1".to_string());
-    let mut config = NodeConfig::local_devnet_default(node_id)
-        .expect("default local devnet configuration must be valid");
+    let mut config = match NodeConfig::local_devnet_default(node_id) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Default local devnet configuration failed: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let env_network = std::env::var("KYRAX_NETWORK").ok();
     let env_chain_id = std::env::var("KYRAX_CHAIN_ID").ok();
@@ -142,12 +147,16 @@ fn main() {
 
     if init_keys_only {
         match init_node_identity(&config) {
-            Ok(summary) => {
-                let json = serde_json::to_string(&summary)
-                    .expect("NodeIdentitySummary serialization must succeed");
-                println!("{json}");
-                return;
-            }
+            Ok(summary) => match serde_json::to_string(&summary) {
+                Ok(json) => {
+                    println!("{json}");
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("NodeIdentitySummary serialization failed: {err}");
+                    std::process::exit(1);
+                }
+            },
             Err(err) => {
                 eprintln!(
                     "KYRAX key initialization failed (fail-closed): {err} [status={}]",
@@ -159,10 +168,16 @@ fn main() {
     }
 
     let serve_metrics = std::env::var("KYRAX_SERVE_METRICS").as_deref() == Ok("1");
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("Tokio runtime initialization failed");
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Tokio runtime initialization failed: {err}");
+            std::process::exit(1);
+        }
+    };
 
     if let Err(err) = rt.block_on(run_node_daemon(config.clone(), serve_metrics)) {
         error!(

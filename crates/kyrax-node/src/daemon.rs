@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -63,9 +63,59 @@ const MAX_FINALIZED_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_HANDSHAKES: usize = 16;
 const MAX_CONCURRENT_RPC_CONNS: usize = 64;
 const MAX_RPC_BLOCKS_RETURNED: usize = 128;
+const MAX_HTTP_REQUESTS_PER_SEC: u32 = 60;
+const MAX_TRACKED_HTTP_IPS: usize = 256;
 const MAX_INBOUND_EVENT_QUEUE: usize = 1024;
 const RATE_LIMIT_PRUNE_INTERVAL_MS: u64 = 1_000;
 const RATE_LIMIT_WINDOW_TTL_SEC: u64 = 60;
+
+struct HttpRateLimiter {
+    windows: BTreeMap<IpAddr, (u64, u32)>,
+}
+
+impl HttpRateLimiter {
+    fn new() -> Self {
+        Self {
+            windows: BTreeMap::new(),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now_sec: u64) -> bool {
+        let cutoff = now_sec.saturating_sub(RATE_LIMIT_WINDOW_TTL_SEC);
+        self.windows.retain(|_, (sec, _)| *sec >= cutoff);
+        if !self.windows.contains_key(&ip) && self.windows.len() >= MAX_TRACKED_HTTP_IPS {
+            return false;
+        }
+        let entry = self.windows.entry(ip).or_insert((now_sec, 0));
+        if entry.0 != now_sec {
+            *entry = (now_sec, 0);
+        }
+        if entry.1 >= MAX_HTTP_REQUESTS_PER_SEC {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+}
+
+fn parse_blocks_pagination(query: Option<&str>) -> (usize, usize) {
+    let mut limit = MAX_RPC_BLOCKS_RETURNED;
+    let mut offset = 0usize;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some(v) = pair.strip_prefix("limit=") {
+                if let Ok(parsed) = v.parse::<usize>() {
+                    limit = parsed.clamp(1, MAX_RPC_BLOCKS_RETURNED);
+                }
+            } else if let Some(v) = pair.strip_prefix("offset=") {
+                if let Ok(parsed) = v.parse::<usize>() {
+                    offset = parsed;
+                }
+            }
+        }
+    }
+    (limit, offset)
+}
 
 fn prune_rate_limiter_windows(limiter: &StdMutex<PeerRateLimiter>, now_sec: u64) {
     if let Ok(mut guard) = limiter.lock() {
@@ -962,6 +1012,24 @@ impl NodeRuntime {
         }
     }
 
+    fn known_equivocators_for(
+        &self,
+        height: BlockHeight,
+        round: Round,
+        phase: VotePhase,
+    ) -> BTreeSet<Address> {
+        if self.hstate.height != height || self.hstate.current_round != round {
+            return BTreeSet::new();
+        }
+        self.hstate
+            .round_state
+            .evidence()
+            .into_iter()
+            .filter(|ev| ev.first_vote.vote.phase == phase)
+            .map(|ev| ev.first_vote.vote.voter)
+            .collect()
+    }
+
     fn progress_consensus(&mut self) {
         if self.halted_reason.is_some() {
             return;
@@ -1647,8 +1715,12 @@ impl NodeRuntime {
                 }
                 let expected_proposer =
                     model.select_proposer_round_robin(height, header_round).ok();
+                let eq_set = self.known_equivocators_for(height, round, VotePhase::Commit);
+                let qc_invalid = commit_qc
+                    .verify_excluding(&self.config.chain_id, &model, &eq_set)
+                    .is_err();
                 if header_round > round
-                    || commit_qc.verify(&self.config.chain_id, &model).is_err()
+                    || qc_invalid
                     || commit_qc.phase != VotePhase::Commit
                     || commit_qc.height != height
                     || commit_qc.round != round
@@ -1681,7 +1753,11 @@ impl NodeRuntime {
                 let Some(model) = self.model.clone() else {
                     return;
                 };
-                if qc.verify(&self.config.chain_id, &model).is_err() {
+                let eq_set = self.known_equivocators_for(qc.height, qc.round, qc.phase);
+                if qc
+                    .verify_excluding(&self.config.chain_id, &model, &eq_set)
+                    .is_err()
+                {
                     self.rejected_invalid_messages += 1;
                     return;
                 }
@@ -2014,9 +2090,26 @@ fn spawn_peer_connection_tasks(
 
 async fn handle_http_request(
     mut stream: tokio::net::TcpStream,
+    peer_ip: IpAddr,
     runtime: Arc<AsyncMutex<NodeRuntime>>,
+    http_limiter: Arc<StdMutex<HttpRateLimiter>>,
     metrics_only: bool,
 ) {
+    let allowed = http_limiter
+        .lock()
+        .map(|mut lim| lim.allow(peer_ip, now_ms() / 1_000))
+        .unwrap_or(false);
+    if !allowed {
+        let resp = concat!(
+            "HTTP/1.1 429 Too Many Requests\r\n",
+            "Content-Type: application/json\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"error\":\"rate limit exceeded\"}"
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        return;
+    }
+
     let mut buf = [0u8; 2048];
     let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => n,
@@ -2026,7 +2119,10 @@ async fn handle_http_request(
     let mut parts = req_str.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_path, None),
+    };
     let is_head = method == "HEAD";
 
     let (status_code, content_type, body) = if !matches!(method, "GET" | "HEAD") {
@@ -2053,12 +2149,14 @@ async fn handle_http_request(
             .unwrap_or_else(|_| "{}".to_string());
         ("200 OK", "application/json", payload)
     } else if path == "/api/v1/blocks" {
+        let (limit, offset) = parse_blocks_pagination(query);
         let guard = runtime.lock().await;
         let blocks: Vec<RpcBlockSummary> = guard
             .finalized_blocks
             .values()
             .rev()
-            .take(MAX_RPC_BLOCKS_RETURNED)
+            .skip(offset)
+            .take(limit)
             .map(block_summary)
             .collect();
         let payload = serde_json::to_string_pretty(&blocks).unwrap_or_else(|_| "[]".to_string());
@@ -2423,17 +2521,19 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     {
         let rt = Arc::clone(&runtime);
         let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_CONNS));
+        let rpc_limiter = Arc::new(StdMutex::new(HttpRateLimiter::new()));
         tokio::spawn(async move {
             loop {
                 match rpc_listener.accept().await {
-                    Ok((stream, _)) => {
+                    Ok((stream, addr)) => {
                         let Ok(permit) = Arc::clone(&rpc_sem).try_acquire_owned() else {
                             continue;
                         };
                         let rt_req = Arc::clone(&rt);
+                        let lim_req = Arc::clone(&rpc_limiter);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_http_request(stream, rt_req, false).await;
+                            handle_http_request(stream, addr.ip(), rt_req, lim_req, false).await;
                         });
                     }
                     Err(err) => {
@@ -2449,17 +2549,19 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     if let Some(m_listener) = metrics_listener {
         let rt = Arc::clone(&runtime);
         let metrics_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_CONNS));
+        let metrics_limiter = Arc::new(StdMutex::new(HttpRateLimiter::new()));
         tokio::spawn(async move {
             loop {
                 match m_listener.accept().await {
-                    Ok((stream, _)) => {
+                    Ok((stream, addr)) => {
                         let Ok(permit) = Arc::clone(&metrics_sem).try_acquire_owned() else {
                             continue;
                         };
                         let rt_req = Arc::clone(&rt);
+                        let lim_req = Arc::clone(&metrics_limiter);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_http_request(stream, rt_req, true).await;
+                            handle_http_request(stream, addr.ip(), rt_req, lim_req, true).await;
                         });
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -3954,5 +4056,27 @@ mod daemon_tests {
         assert_eq!(status.finalized_blocks.last().map(|b| b.height), Some(total));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_rate_limiter_enforces_quota_and_prunes_stale_ips() {
+        let mut limiter = HttpRateLimiter::new();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..MAX_HTTP_REQUESTS_PER_SEC {
+            assert!(limiter.allow(ip, 1_000));
+        }
+        assert!(!limiter.allow(ip, 1_000));
+        assert!(limiter.allow(ip, 1_001));
+    }
+
+    #[test]
+    fn parse_blocks_pagination_clamps_bounds() {
+        assert_eq!(parse_blocks_pagination(None), (MAX_RPC_BLOCKS_RETURNED, 0));
+        assert_eq!(parse_blocks_pagination(Some("limit=10&offset=5")), (10, 5));
+        assert_eq!(parse_blocks_pagination(Some("limit=0")), (1, 0));
+        assert_eq!(
+            parse_blocks_pagination(Some("limit=99999&offset=3")),
+            (MAX_RPC_BLOCKS_RETURNED, 3)
+        );
     }
 }

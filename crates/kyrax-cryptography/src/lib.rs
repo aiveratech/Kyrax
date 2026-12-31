@@ -55,7 +55,7 @@ impl PublicKey {
             VerifyingKey::from_bytes(&self.0).map_err(|_| CryptoError::InvalidPublicKey)?;
         let sig = Signature::from_bytes(&signature.0);
         verifying_key
-            .verify(message, &sig)
+            .verify_strict(message, &sig)
             .map_err(|_| CryptoError::SignatureVerificationFailed)
     }
 }
@@ -179,6 +179,14 @@ mod tests {
         assert!(kp.public_key().verify(msg, &sig).is_ok());
         assert_eq!(
             kp.public_key().verify(b"tampered", &sig).unwrap_err(),
+            CryptoError::SignatureVerificationFailed
+        );
+
+        // Non-canonical signature (S >= L or flipped high bits) must be rejected by verify_strict
+        let mut malleable = sig;
+        malleable.0[63] |= 0x80;
+        assert_eq!(
+            kp.public_key().verify(msg, &malleable).unwrap_err(),
             CryptoError::SignatureVerificationFailed
         );
     }

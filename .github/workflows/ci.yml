@@ -120,6 +120,19 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  security-audit:
+    name: Dependency Security Audit (Advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run RustSec advisory audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   web-portal:
     name: Web Portal TypeCheck, Build & API Tests
     runs-on: ubuntu-latest

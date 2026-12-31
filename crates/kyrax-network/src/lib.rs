@@ -195,13 +195,6 @@ impl FutureMessageBuffer {
         current_round: Round,
         vote: SignedConsensusVote,
     ) -> Result<(), NetworkError> {
-        // Mandatory verification before trusting or storing any untrusted network vote
-        vote.verify(expected_chain_id)
-            .map_err(|_| NetworkError::InvalidConsensusMessage)?;
-        if model.active_power_of(&vote.vote.voter) == 0 {
-            return Err(NetworkError::UnauthorizedValidator);
-        }
-
         let target_h = vote.vote.height;
         let target_r = vote.vote.round;
         if target_h < current_height || (target_h == current_height && target_r <= current_round) {
@@ -215,6 +208,13 @@ impl FutureMessageBuffer {
         }
         if self.total_count >= self.max_total_messages {
             return Err(NetworkError::BufferFull);
+        }
+
+        // Mandatory cryptographic verification before trusting or storing any untrusted vote
+        vote.verify(expected_chain_id)
+            .map_err(|_| NetworkError::InvalidConsensusMessage)?;
+        if model.active_power_of(&vote.vote.voter) == 0 {
+            return Err(NetworkError::UnauthorizedValidator);
         }
         let slot = self.slots.entry((target_h, target_r)).or_default();
         if slot.iter().any(|existing| existing == &vote) {

@@ -118,6 +118,21 @@ impl StorageBackend for InMemoryStorage {
 
 type SnapshotEntries = BTreeMap<(StorageNamespace, Vec<u8>), Vec<u8>>;
 
+fn encode_snapshot_entries(
+    snapshot: &SnapshotEntries,
+    limit: u64,
+) -> Result<Vec<u8>, StorageError> {
+    let payload = bincode::serialize(snapshot).map_err(|e| StorageError::Io(e.to_string()))?;
+    let actual_bytes = payload.len() as u64;
+    if actual_bytes > limit {
+        return Err(StorageError::SnapshotTooLarge {
+            max_bytes: limit,
+            actual_bytes,
+        });
+    }
+    Ok(payload)
+}
+
 fn decode_snapshot_entries(payload: &[u8], limit: u64) -> Result<SnapshotEntries, StorageError> {
     if payload.len() as u64 > limit {
         return Err(StorageError::Corruption);
@@ -192,7 +207,7 @@ impl AtomicFileStorage {
     }
 
     fn flush_atomic(&self, snapshot: &SnapshotEntries) -> Result<(), StorageError> {
-        let payload = bincode::serialize(snapshot).map_err(|e| StorageError::Io(e.to_string()))?;
+        let payload = encode_snapshot_entries(snapshot, MAX_STORAGE_SNAPSHOT_BYTES)?;
         let checksum = Sha256::digest(&payload);
 
         let parent = self
@@ -283,6 +298,8 @@ pub enum StorageError {
     Io(String),
     #[error("corrupted record in storage namespace")]
     Corruption,
+    #[error("storage snapshot exceeds limit ({actual_bytes} > {max_bytes} bytes)")]
+    SnapshotTooLarge { max_bytes: u64, actual_bytes: u64 },
 }
 
 #[cfg(test)]
@@ -442,5 +459,15 @@ mod tests {
 
         let _ = fs::remove_file(&link);
         let _ = fs::remove_file(&target);
+    }
+
+    #[test]
+    fn encode_snapshot_entries_rejects_oversized_payload_before_write() {
+        let mut entries = BTreeMap::new();
+        entries.insert((StorageNamespace::Metadata, b"big".to_vec()), vec![1u8; 64]);
+        assert!(matches!(
+            encode_snapshot_entries(&entries, 32),
+            Err(StorageError::SnapshotTooLarge { max_bytes: 32, .. })
+        ));
     }
 }

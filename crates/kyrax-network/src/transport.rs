@@ -317,7 +317,7 @@ impl NoiseTcpReader {
             }
         }
 
-        let mut plaintext = Vec::with_capacity(total_len);
+        let mut plaintext = Vec::with_capacity(total_len.min(NOISE_MAX_CHUNK_BYTES));
         while plaintext.len() < total_len {
             let chunk = self.recv_encrypted_chunk().await?;
             if chunk.is_empty() || plaintext.len() + chunk.len() > total_len {
@@ -492,7 +492,7 @@ impl NoiseTcpConnection {
             }
         }
 
-        let mut plaintext = Vec::with_capacity(total_len);
+        let mut plaintext = Vec::with_capacity(total_len.min(NOISE_MAX_CHUNK_BYTES));
         while plaintext.len() < total_len {
             let chunk = self.recv_encrypted_chunk().await?;
             if chunk.is_empty() || plaintext.len() + chunk.len() > total_len {

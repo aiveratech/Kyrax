@@ -36,7 +36,7 @@
 
 ## 3. Görev 4: Dockerfile Güncellemesi
 
-- `Dockerfile` içerisindeki eski `rust:1.80-slim-bookworm` imajı, modern Edition 2024 uyumluluğu ve güvenlik güncellemeleri için `rust:stable-slim-bookworm` olarak yükseltilmiştir.
+- `Dockerfile` içerisindeki eski `rust:1.80-slim-bookworm` imajı, tekrarlanabilir derlemeler için sabit `rust:1.85.0-slim-bookworm` sürümüne sabitlenmiştir.
 - Konteyner derleme ve `kyrax-node` binary üretimi doğrulanmıştır.
 
 ---

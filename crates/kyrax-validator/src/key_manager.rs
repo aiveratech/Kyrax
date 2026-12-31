@@ -27,6 +27,13 @@ const SEED_LEN: usize = 32;
 const CHECKSUM_LEN: usize = 32;
 const KEY_FILE_TOTAL_LEN: usize = KEY_FILE_MAGIC.len() + CHECKSUM_LEN + SEED_LEN;
 
+fn wipe_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        *byte = 0;
+    }
+    std::hint::black_box(buf);
+}
+
 /// Identifies the security tier backing a validator signing key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyBackendKind {
@@ -116,11 +123,11 @@ impl FileKeyManager {
         } else {
             let mut seed = [0u8; SEED_LEN];
             OsRng.fill_bytes(&mut seed);
-            write_key_file_atomic(&path, &seed)?;
-            Ok(Self {
-                path,
-                keypair: KeyPair::from_seed_bytes(seed),
-            })
+            let write_res = write_key_file_atomic(&path, &seed);
+            let keypair = KeyPair::from_seed_bytes(seed);
+            wipe_bytes(&mut seed);
+            write_res?;
+            Ok(Self { path, keypair })
         }
     }
 
@@ -151,10 +158,10 @@ impl FileKeyManager {
 
         let mut seed = [0u8; SEED_LEN];
         seed.copy_from_slice(seed_slice);
-        Ok(Self {
-            path,
-            keypair: KeyPair::from_seed_bytes(seed),
-        })
+        let keypair = KeyPair::from_seed_bytes(seed);
+        wipe_bytes(&mut seed);
+        wipe_bytes(&mut raw);
+        Ok(Self { path, keypair })
     }
 
     pub fn path(&self) -> &Path {
@@ -184,7 +191,10 @@ impl FileKeyManager {
 
         let mut seed = [0u8; SEED_LEN];
         seed.copy_from_slice(&raw[seed_start..]);
-        write_key_file_atomic(backup_path, &seed)
+        let res = write_key_file_atomic(backup_path, &seed);
+        wipe_bytes(&mut seed);
+        wipe_bytes(&mut raw);
+        res
     }
 }
 

@@ -24,8 +24,16 @@ pub struct MerkleProofStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MerkleProof {
     pub leaf_index: usize,
+    pub leaf_count: usize,
     pub leaf_hash: Hash256,
     pub steps: Vec<MerkleProofStep>,
+}
+
+fn finalize_merkle_root(root_node: &Hash256, leaf_count: usize) -> Hash256 {
+    let mut payload = [0u8; 40];
+    payload[..32].copy_from_slice(root_node.as_bytes());
+    payload[32..].copy_from_slice(&(leaf_count as u64).to_le_bytes());
+    sha256_domain(b"KYRAX_MERKLE_ROOT_V2", &payload)
 }
 
 fn hash_leaf(leaf: &Hash256) -> Hash256 {
@@ -39,8 +47,8 @@ fn hash_node(left: &Hash256, right: &Hash256) -> Hash256 {
     sha256_domain(b"KYRAX_MERKLE_NODE_V1", &combined)
 }
 
-/// Computes a binary Merkle root with leaf/internal node domain separation
-/// to prevent second-preimage ambiguity attacks.
+/// Computes a binary Merkle root with leaf/internal node domain separation,
+/// non-duplicating odd-node promotion, and leaf-count binding to prevent CVE-2012-2459 attacks.
 pub fn compute_merkle_root(leaves: &[Hash256]) -> Hash256 {
     if leaves.is_empty() {
         return sha256_domain(b"KYRAX_MERKLE_EMPTY_V1", &[]);
@@ -51,13 +59,16 @@ pub fn compute_merkle_root(leaves: &[Hash256]) -> Hash256 {
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
-            let right = if pair.len() == 2 { pair[1] } else { pair[0] };
-            next.push(hash_node(&pair[0], &right));
+            if pair.len() == 2 {
+                next.push(hash_node(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
         }
         level = next;
     }
 
-    level[0]
+    finalize_merkle_root(&level[0], leaves.len())
 }
 
 /// Generates an inclusion proof for `leaf_index` in `leaves`.
@@ -72,20 +83,20 @@ pub fn generate_merkle_proof(leaves: &[Hash256], leaf_index: usize) -> Option<Me
     while level.len() > 1 {
         let is_right = idx % 2 == 1;
         let sibling_idx = if is_right { idx - 1 } else { idx + 1 };
-        let sibling_hash = if sibling_idx < level.len() {
-            level[sibling_idx]
-        } else {
-            level[idx]
-        };
-        steps.push(MerkleProofStep {
-            sibling_hash,
-            is_left_sibling: is_right,
-        });
+        if sibling_idx < level.len() {
+            steps.push(MerkleProofStep {
+                sibling_hash: level[sibling_idx],
+                is_left_sibling: is_right,
+            });
+        }
 
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
-            let right = if pair.len() == 2 { pair[1] } else { pair[0] };
-            next.push(hash_node(&pair[0], &right));
+            if pair.len() == 2 {
+                next.push(hash_node(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
         }
         level = next;
         idx /= 2;
@@ -93,6 +104,7 @@ pub fn generate_merkle_proof(leaves: &[Hash256], leaf_index: usize) -> Option<Me
 
     Some(MerkleProof {
         leaf_index,
+        leaf_count: leaves.len(),
         leaf_hash: leaves[leaf_index],
         steps,
     })
@@ -100,21 +112,38 @@ pub fn generate_merkle_proof(leaves: &[Hash256], leaf_index: usize) -> Option<Me
 
 /// Verifies a Merkle inclusion proof against an expected root hash.
 pub fn verify_merkle_proof(proof: &MerkleProof, expected_root: &Hash256) -> bool {
+    if proof.leaf_count == 0 || proof.leaf_index >= proof.leaf_count {
+        return false;
+    }
     let mut current = hash_leaf(&proof.leaf_hash);
     let mut idx = proof.leaf_index;
-    for step in &proof.steps {
-        let expected_left_sibling = idx % 2 == 1;
-        if step.is_left_sibling != expected_left_sibling {
-            return false;
+    let mut level_len = proof.leaf_count;
+    let mut steps = proof.steps.iter();
+
+    while level_len > 1 {
+        let is_odd_last = level_len % 2 == 1 && idx == level_len - 1;
+        if !is_odd_last {
+            let Some(step) = steps.next() else {
+                return false;
+            };
+            let expected_left_sibling = idx % 2 == 1;
+            if step.is_left_sibling != expected_left_sibling {
+                return false;
+            }
+            current = if step.is_left_sibling {
+                hash_node(&step.sibling_hash, &current)
+            } else {
+                hash_node(&current, &step.sibling_hash)
+            };
         }
-        current = if step.is_left_sibling {
-            hash_node(&step.sibling_hash, &current)
-        } else {
-            hash_node(&current, &step.sibling_hash)
-        };
         idx /= 2;
+        level_len = level_len.div_ceil(2);
     }
-    idx == 0 && &current == expected_root
+
+    if steps.next().is_some() {
+        return false;
+    }
+    finalize_merkle_root(&current, proof.leaf_count) == *expected_root
 }
 
 /// Validates structural continuity between a parent block header hash/height and a candidate block.
@@ -266,5 +295,18 @@ mod tests {
                 actual: 2,
             })
         );
+    }
+
+    #[test]
+    fn merkle_root_rejects_odd_leaf_duplication_ambiguity() {
+        let a = Hash256::from_bytes([1u8; 32]);
+        let b = Hash256::from_bytes([2u8; 32]);
+        let c = Hash256::from_bytes([3u8; 32]);
+        let root_three = compute_merkle_root(&[a, b, c]);
+        let root_dup = compute_merkle_root(&[a, b, c, c]);
+        assert_ne!(root_three, root_dup);
+        let proof_c = generate_merkle_proof(&[a, b, c], 2).unwrap();
+        assert!(verify_merkle_proof(&proof_c, &root_three));
+        assert!(!verify_merkle_proof(&proof_c, &root_dup));
     }
 }

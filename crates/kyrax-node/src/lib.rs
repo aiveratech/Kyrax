@@ -225,11 +225,9 @@ pub fn bootstrap_node_with_hsm(
     hsm_provider: Option<Box<dyn HsmProvider>>,
 ) -> Result<(AtomicFileStorage, ValidatorNode), NodeError> {
     if config.validator_mode == ValidatorRunMode::ProductionValidator || !config.simulated_mode {
-        if hsm_provider.is_none() {
-            return Err(NodeError::MissingHsmProvider);
-        }
+        let provider = hsm_provider.ok_or(NodeError::MissingHsmProvider)?;
         // Validate external HSM configuration before refusing unproven consensus
-        let _hsm = ExternalHsmKeyManager::connect(hsm_provider.expect("checked is_none above"))
+        let _hsm = ExternalHsmKeyManager::connect(provider)
             .map_err(|e| NodeError::ValidatorInitError(e.to_string()))?;
         return Err(NodeError::ConsensusNotProductionReady);
     }

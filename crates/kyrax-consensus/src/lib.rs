@@ -446,7 +446,13 @@ impl ConsensusRoundState {
             block_hash: hash,
             votes,
         };
-        qc.verify(&self.chain_id, model)?;
+        let equivocators: BTreeSet<Address> = self
+            .evidence
+            .keys()
+            .filter(|(p, _)| *p == phase)
+            .map(|(_, addr)| *addr)
+            .collect();
+        qc.verify_excluding(&self.chain_id, model, &equivocators)?;
         Ok(qc)
     }
 }
@@ -471,6 +477,17 @@ impl QuorumCertificate {
         expected_chain_id: &ChainId,
         model: &QuorumModel,
     ) -> Result<(), ConsensusError> {
+        self.verify_excluding(expected_chain_id, model, &BTreeSet::new())
+    }
+
+    /// Same verification as `verify`, while additionally rejecting any vote from a validator
+    /// in `excluded` (e.g. validators with recorded `EquivocationEvidence`).
+    pub fn verify_excluding(
+        &self,
+        expected_chain_id: &ChainId,
+        model: &QuorumModel,
+        excluded: &BTreeSet<Address>,
+    ) -> Result<(), ConsensusError> {
         if &self.chain_id != expected_chain_id {
             return Err(ConsensusError::ChainIdMismatch);
         }
@@ -485,6 +502,9 @@ impl QuorumCertificate {
                 || v.block_hash != self.block_hash
             {
                 return Err(ConsensusError::InvalidQuorumCertificate);
+            }
+            if excluded.contains(&v.voter) {
+                return Err(ConsensusError::EquivocationDetected);
             }
             if !seen.insert(v.voter) {
                 return Err(ConsensusError::DuplicateVoteInCertificate);
@@ -1500,5 +1520,31 @@ mod tests {
             HeightConsensusState::from_bytes(&oversized),
             Err(ConsensusError::Serialization(_))
         ));
+    }
+
+    #[test]
+    fn qc_verify_excluding_rejects_known_equivocator() {
+        let chain_id = test_chain_id();
+        let (model, keys) = sample_validators_and_keys(4);
+        let block_hash = Hash256::from_bytes([0xcd; 32]);
+        let votes: Vec<SignedConsensusVote> = keys[0..3]
+            .iter()
+            .map(|kp| signed_vote(&chain_id, 12, 0, VotePhase::Prepare, block_hash, kp))
+            .collect();
+        let qc = QuorumCertificate {
+            chain_id: chain_id.clone(),
+            height: 12,
+            round: 0,
+            phase: VotePhase::Prepare,
+            block_hash,
+            votes,
+        };
+        assert!(qc.verify(&chain_id, &model).is_ok());
+
+        let excluded = BTreeSet::from([keys[0].public_key().derive_address()]);
+        assert_eq!(
+            qc.verify_excluding(&chain_id, &model, &excluded),
+            Err(ConsensusError::EquivocationDetected)
+        );
     }
 }
