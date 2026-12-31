@@ -50,7 +50,7 @@ Mevcut `kyrax-consensus` tasarımında (`view_change.rs:199-206`):
 
 ## 5. Güvenlik ve uygulama durumu
 
-- Bu RFC ve `compact_qc` modülü araştırma/prototip kapsamındadır; mevcut Ed25519 tabanlı QC ve NewView akışına henüz bağlanmış değildir.
-- `BlsVerifier` bir entegrasyon sınırıdır; bu değişiklik gerçek BLS pairing doğrulayıcısı veya Proof-of-Possession kayıt/doğrulama mekanizması sağlamaz.
-- BLS anahtar kaydı, PoP doğrulaması, güvenli aggregate imza üretimi, wire-protocol sürüm geçişi ve gerçek multi-node benchmark tamamlanmadan bu tipler üretim konsensüsünde kullanılmamalıdır.
+- Bu RFC, `compact_qc` modülü ve opsiyonel `bls-qc` feature'ı (`crates/kyrax-cryptography/src/bls.rs` + `RegistryBlsVerifier`) araştırma/prototip kapsamındadır; mevcut Ed25519 tabanlı QC ve NewView akışına henüz bağlanmış değildir.
+- `blst` bağımlılığı `Cargo.toml` içinde opsiyonel olarak tanımlanmıştır; `Cargo.lock` güncellemesi ve gerçek `cargo test --workspace --all-features` doğrulaması Rust araç zinciri bulunan ortamda yapılmalıdır.
+- Canlı düğümde BLS anahtar kaydı, wire-protocol sürüm geçişi (`PROTOCOL_VERSION = 3`) ve gerçek 4–500 validator benchmark tamamlanmadan bu tipler üretim konsensüsünde kullanılmamalıdır.
 - Bu RFC tek başına `KYX-005` / `KYX-006` bulgularının üretim düzeyinde kapatıldığını kanıtlamaz.

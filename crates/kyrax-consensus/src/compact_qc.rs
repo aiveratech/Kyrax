@@ -76,10 +76,8 @@ impl SignerBitmap {
         let rem = count % 8;
         if rem != 0 {
             let mask = !((1u8 << rem) - 1);
-            if let Some(&last) = self.bytes.last() {
-                if (last & mask) != 0 {
-                    return Err(ConsensusError::InvalidQuorumCertificate);
-                }
+            if self.bytes.last().is_some_and(|&b| (b & mask) != 0) {
+                return Err(ConsensusError::InvalidQuorumCertificate);
             }
         }
         Ok(())
@@ -131,10 +129,15 @@ impl<'de> Deserialize<'de> for AggregatedBlsSignature {
                     .map_err(|_| E::invalid_length(v.len(), &self))?;
                 Ok(AggregatedBlsSignature(arr))
             }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
                 let mut out = [0u8; BLS_SIG_MIN_SIG_LEN];
                 for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
                 }
                 if seq.next_element::<u8>()?.is_some() {
                     return Err(serde::de::Error::invalid_length(BLS_SIG_MIN_SIG_LEN + 1, &self));
@@ -277,8 +280,7 @@ impl CompactNewViewMessage {
         if &self.chain_id != expected_chain_id {
             return Err(ConsensusError::ChainIdMismatch);
         }
-        let expected_proposer =
-            model.select_proposer_round_robin(self.height, self.new_round)?;
+        let expected_proposer = model.select_proposer_round_robin(self.height, self.new_round)?;
         if self.proposer != expected_proposer {
             return Err(ConsensusError::InvalidNewViewProposer);
         }
@@ -402,8 +404,12 @@ impl BlsVerifier for RegistryBlsVerifier {
         agg_sig: &AggregatedBlsSignature,
         dst: &[u8],
     ) -> Result<(), ConsensusError> {
+        let mut seen = BTreeSet::new();
         let mut pks = Vec::with_capacity(signers.len());
         for addr in signers {
+            if !seen.insert(*addr) {
+                return Err(ConsensusError::DuplicateVoteInCertificate);
+            }
             let pk = self.keys.get(addr).ok_or(ConsensusError::UnknownValidator)?;
             pks.push(*pk);
         }

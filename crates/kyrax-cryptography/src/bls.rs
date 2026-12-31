@@ -78,8 +78,7 @@ impl BlsSignature {
     /// Parses and subgroup-checks a compressed 48-byte G1 signature.
     pub fn to_blst(&self) -> Result<BlstSignature, BlsError> {
         let sig = BlstSignature::from_bytes(&self.0).map_err(|_| BlsError::InvalidSignature)?;
-        sig.validate(true)
-            .map_err(|_| BlsError::InvalidSignature)?;
+        sig.validate(true).map_err(|_| BlsError::InvalidSignature)?;
         Ok(sig)
     }
 }
