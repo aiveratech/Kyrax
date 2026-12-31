@@ -172,6 +172,9 @@ mod tests {
             sender_public_key: kp.public_key(),
             signature: kp.sign(digest.as_bytes()),
         };
-        assert_eq!(signed.verify_signature_and_sender(), Err(CoreError::MemoTooLarge));
+        assert_eq!(
+            signed.verify_signature_and_sender(),
+            Err(CoreError::MemoTooLarge)
+        );
     }
 }
