@@ -32,6 +32,8 @@ sha2 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand = "0.8"
 hex = "0.4"
+blst = "0.3"
+zeroize = "1.8"
 
 # Async Runtime & Networking (Noise XX encrypted TCP P2P)
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
