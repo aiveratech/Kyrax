@@ -7,7 +7,7 @@
 //! - Secret/private keys MUST NEVER implement `Display` or `Debug` printing raw key bytes.
 //! - Key generation relies exclusively on OS-backed CSPRNG (`OsRng`).
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use kyrax_types::{Address, Hash256};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
