@@ -12,6 +12,11 @@ ed25519-dalek.workspace = true
 rand.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+blst = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 bincode.workspace = true
+
+[features]
+bls-qc = ["dep:blst", "dep:zeroize"]
