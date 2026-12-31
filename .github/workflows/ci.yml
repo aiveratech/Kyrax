@@ -123,6 +123,9 @@ jobs:
   security-audit:
     name: Dependency Security Audit (Advisory)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     continue-on-error: true
     steps:
       - name: Checkout repository
