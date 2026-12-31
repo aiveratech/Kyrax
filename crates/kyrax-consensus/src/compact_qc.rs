@@ -364,6 +364,55 @@ impl CompactNewViewMessage {
     }
 }
 
+/// Production `BlsVerifier` implementation backed by `blst` (`bls-qc` feature).
+/// Only public keys that passed Proof-of-Possession (`verify_pop`) may be registered.
+#[cfg(feature = "bls-qc")]
+#[derive(Clone, Default)]
+pub struct RegistryBlsVerifier {
+    keys: std::collections::BTreeMap<Address, kyrax_cryptography::bls::BlsPublicKey>,
+}
+
+#[cfg(feature = "bls-qc")]
+impl RegistryBlsVerifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a validator's BLS12-381 public key ONLY after verifying its Proof of Possession.
+    pub fn register_with_pop(
+        &mut self,
+        validator: Address,
+        public_key: kyrax_cryptography::bls::BlsPublicKey,
+        pop: &kyrax_cryptography::bls::BlsSignature,
+    ) -> Result<(), ConsensusError> {
+        public_key
+            .verify_pop(pop)
+            .map_err(|_| ConsensusError::InvalidSignature)?;
+        self.keys.insert(validator, public_key);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "bls-qc")]
+impl BlsVerifier for RegistryBlsVerifier {
+    fn verify_fast_aggregate(
+        &self,
+        signers: &[Address],
+        message: &[u8],
+        agg_sig: &AggregatedBlsSignature,
+        dst: &[u8],
+    ) -> Result<(), ConsensusError> {
+        let mut pks = Vec::with_capacity(signers.len());
+        for addr in signers {
+            let pk = self.keys.get(addr).ok_or(ConsensusError::UnknownValidator)?;
+            pks.push(*pk);
+        }
+        let bls_sig = kyrax_cryptography::bls::BlsSignature(agg_sig.0);
+        kyrax_cryptography::bls::verify_fast_aggregate(&pks, message, &bls_sig, dst)
+            .map_err(|_| ConsensusError::InvalidSignature)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
