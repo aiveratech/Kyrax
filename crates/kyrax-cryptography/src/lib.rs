@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use thiserror::Error;
 
+#[cfg(feature = "bls-qc")]
+pub mod bls;
+
 pub const PUBLIC_KEY_LEN: usize = 32;
 pub const SIGNATURE_LEN: usize = 64;
 
