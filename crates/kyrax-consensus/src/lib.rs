@@ -15,6 +15,7 @@
 //! - Live P2P transport, rate limiting, and future-round buffering (`KYRAX-AUD-011`)
 //! - Constant-size signature deserializer hardening (`KYRAX-AUD-012`)
 
+use bincode::Options;
 use kyrax_cryptography::{sha256_domain, DigitalSignature, KeyPair, PublicKey};
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256, Round};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ pub use view_change::{
 
 /// Explicit phase flag guarding accidental production usage.
 pub const CONSENSUS_MATURITY_STATUS: &str = "RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE";
+const MAX_HEIGHT_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Validator entry participating in consensus research simulations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,9 +703,18 @@ impl HeightConsensusState {
         bincode::serialize(self).map_err(|e| ConsensusError::Serialization(e.to_string()))
     }
 
-    /// Decodes a persisted height-state snapshot (fail-closed on corruption).
+    /// Decodes a persisted height-state snapshot (fail-closed on corruption or oversized data).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConsensusError> {
-        bincode::deserialize(bytes).map_err(|e| ConsensusError::Serialization(e.to_string()))
+        if bytes.len() as u64 > MAX_HEIGHT_STATE_BYTES {
+            return Err(ConsensusError::Serialization(
+                "height state snapshot exceeds maximum allowed size".into(),
+            ));
+        }
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_HEIGHT_STATE_BYTES)
+            .deserialize(bytes)
+            .map_err(|e| ConsensusError::Serialization(e.to_string()))
     }
 }
 
@@ -1480,5 +1491,14 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn height_state_from_bytes_rejects_oversized_payload() {
+        let oversized = vec![0u8; MAX_HEIGHT_STATE_BYTES as usize + 1];
+        assert!(matches!(
+            HeightConsensusState::from_bytes(&oversized),
+            Err(ConsensusError::Serialization(_))
+        ));
     }
 }

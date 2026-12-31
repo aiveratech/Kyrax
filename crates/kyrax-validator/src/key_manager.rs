@@ -132,6 +132,7 @@ impl FileKeyManager {
         let mut raw = Vec::new();
         File::open(&path)
             .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?
+            .take(KEY_FILE_TOTAL_LEN as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
 
@@ -169,6 +170,7 @@ impl FileKeyManager {
         let mut raw = Vec::new();
         File::open(&self.path)
             .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?
+            .take(KEY_FILE_TOTAL_LEN as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
         if raw.len() != KEY_FILE_TOTAL_LEN || &raw[..KEY_FILE_MAGIC.len()] != KEY_FILE_MAGIC {
@@ -320,9 +322,9 @@ fn write_key_file_atomic(path: &Path, seed: &[u8; SEED_LEN]) -> Result<(), Valid
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    let dir = File::open(parent).map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
+    dir.sync_all()
+        .map_err(|e| ValidatorError::KeyManagerError(e.to_string()))?;
     Ok(())
 }
 

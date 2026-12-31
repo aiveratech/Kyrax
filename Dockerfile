@@ -38,5 +38,7 @@ USER kyrax
 
 EXPOSE 26656 26657 9100
 
+HEALTHCHECK --interval=5s --timeout=3s --retries=12 CMD curl -fsS http://127.0.0.1:26657/health >/dev/null || exit 1
+
 ENTRYPOINT ["/usr/local/bin/devnet-entrypoint.sh"]
 

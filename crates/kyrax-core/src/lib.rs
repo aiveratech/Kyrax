@@ -8,6 +8,11 @@ use kyrax_types::{Address, BaseUnit, BlockHeight, ChainId, Hash256, Nonce, Round
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Maximum permitted transaction memo size in bytes.
+pub const MAX_TX_MEMO_BYTES: usize = 1024;
+/// Maximum permitted transactions per block.
+pub const MAX_BLOCK_TXS: usize = 10_000;
+
 /// Unsigned transaction payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransactionPayload {
@@ -47,6 +52,9 @@ impl SignedTransaction {
     }
 
     pub fn verify_signature_and_sender(&self) -> Result<(), CoreError> {
+        if self.payload.memo.len() > MAX_TX_MEMO_BYTES {
+            return Err(CoreError::MemoTooLarge);
+        }
         let derived = self.sender_public_key.derive_address();
         if derived != self.payload.sender {
             return Err(CoreError::SenderAddressMismatch);
@@ -95,6 +103,8 @@ pub enum CoreError {
     SenderAddressMismatch,
     #[error("transaction signature verification failed")]
     InvalidSignature,
+    #[error("transaction memo exceeds maximum allowed size")]
+    MemoTooLarge,
 }
 
 #[cfg(test)]
@@ -141,5 +151,27 @@ mod tests {
         let first = header.hash().unwrap();
         let second = header.hash().unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn oversized_memo_is_rejected() {
+        let kp = KeyPair::generate();
+        let recipient = KeyPair::generate().public_key().derive_address();
+        let payload = TransactionPayload {
+            chain_id: ChainId::new("kyrax-local-devnet-0").unwrap(),
+            sender: kp.public_key().derive_address(),
+            recipient,
+            amount: 1,
+            fee_unit: 1,
+            nonce: 0,
+            memo: vec![0xaa; MAX_TX_MEMO_BYTES + 1],
+        };
+        let digest = payload.signing_digest().unwrap();
+        let signed = SignedTransaction {
+            payload,
+            sender_public_key: kp.public_key(),
+            signature: kp.sign(digest.as_bytes()),
+        };
+        assert_eq!(signed.verify_signature_and_sender(), Err(CoreError::MemoTooLarge));
     }
 }

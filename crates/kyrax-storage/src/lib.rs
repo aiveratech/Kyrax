@@ -140,20 +140,41 @@ impl AtomicFileStorage {
     /// Opens an existing snapshot file (failing closed on corruption) or creates an empty store.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
-        if !path.exists() {
-            return Ok(Self {
-                path,
-                entries: BTreeMap::new(),
-            });
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    path,
+                    entries: BTreeMap::new(),
+                });
+            }
+            Err(err) => return Err(StorageError::Io(err.to_string())),
+        };
+        #[cfg(unix)]
+        if meta.file_type().is_symlink() {
+            return Err(StorageError::Io("storage path must not be a symlink".into()));
+        }
+
+        let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
+        let max_file_len = MAX_STORAGE_SNAPSHOT_BYTES.saturating_add(header_len as u64);
+        if meta.len() > max_file_len {
+            return Err(StorageError::Corruption);
+        }
+
+        let file = File::open(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        let file_meta = file.metadata().map_err(|e| StorageError::Io(e.to_string()))?;
+        if file_meta.len() > max_file_len {
+            return Err(StorageError::Corruption);
         }
 
         let mut raw = Vec::new();
-        File::open(&path)
-            .map_err(|e| StorageError::Io(e.to_string()))?
+        file.take(max_file_len.saturating_add(1))
             .read_to_end(&mut raw)
             .map_err(|e| StorageError::Io(e.to_string()))?;
 
-        let header_len = FILE_MAGIC.len() + CHECKSUM_LEN;
+        if raw.len() as u64 > max_file_len {
+            return Err(StorageError::Corruption);
+        }
         if raw.len() < header_len || &raw[..FILE_MAGIC.len()] != FILE_MAGIC {
             return Err(StorageError::Corruption);
         }
@@ -398,5 +419,28 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_file_storage_rejects_symlink_on_unix() {
+        let target = unique_temp_path("symlink_target");
+        let link = unique_temp_path("symlink_alias");
+        let _ = fs::remove_file(&target);
+        let _ = fs::remove_file(&link);
+
+        let mut store = AtomicFileStorage::open(&target).unwrap();
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            }])
+            .unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(AtomicFileStorage::open(&link), Err(StorageError::Io(_))));
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
     }
 }

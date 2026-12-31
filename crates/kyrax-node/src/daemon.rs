@@ -61,6 +61,8 @@ const MAX_FUTURE_ROUND_LOOKAHEAD: Round = 16;
 const MAX_HEADER_META_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FINALIZED_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+const MAX_CONCURRENT_RPC_CONNS: usize = 64;
+const MAX_RPC_BLOCKS_RETURNED: usize = 128;
 const MAX_INBOUND_EVENT_QUEUE: usize = 1024;
 const RATE_LIMIT_PRUNE_INTERVAL_MS: u64 = 1_000;
 const RATE_LIMIT_WINDOW_TTL_SEC: u64 = 60;
@@ -229,12 +231,23 @@ pub struct P2pStaticIdentity {
     pub peer_id: PeerId,
 }
 
+impl std::fmt::Debug for P2pStaticIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P2pStaticIdentity")
+            .field("private", &"[REDACTED]")
+            .field("public_len", &self.public.len())
+            .field("peer_id", &self.peer_id)
+            .finish()
+    }
+}
+
 pub fn load_or_create_p2p_identity(path: &Path) -> Result<P2pStaticIdentity, NodeError> {
     if path.exists() {
         verify_p2p_key_permissions(path)?;
         let mut raw = Vec::new();
         File::open(path)
             .map_err(|e| NodeError::RuntimeError(e.to_string()))?
+            .take(P2P_KEY_TOTAL_LEN as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| NodeError::RuntimeError(e.to_string()))?;
         if raw.len() != P2P_KEY_TOTAL_LEN || &raw[..P2P_KEY_MAGIC.len()] != P2P_KEY_MAGIC {
@@ -785,7 +798,14 @@ impl NodeRuntime {
     }
 
     fn status_snapshot(&self) -> NodeRpcStatus {
-        let finalized_blocks = self.finalized_blocks.values().map(block_summary).collect();
+        let total_blocks = self.finalized_blocks.len();
+        let skip = total_blocks.saturating_sub(MAX_RPC_BLOCKS_RETURNED);
+        let finalized_blocks = self
+            .finalized_blocks
+            .values()
+            .skip(skip)
+            .map(block_summary)
+            .collect();
         let latest_finalized_hash = self
             .finalized_blocks
             .get(&self.finalized_height)
@@ -1089,9 +1109,16 @@ impl NodeRuntime {
             self.try_sign_and_record_vote(height, round, VotePhase::PreCommit, locked);
         }
 
-        // Advance Commit when PreCommit quorum locks precommitted_hash
+        // Advance Commit when PreCommit quorum locks precommitted_hash and header is verified
         if let Some(precommitted) = self.hstate.round_state.precommitted_hash {
-            self.try_sign_and_record_vote(height, round, VotePhase::Commit, precommitted);
+            if self.verified_headers.contains_key(&(height, precommitted)) {
+                self.try_sign_and_record_vote(height, round, VotePhase::Commit, precommitted);
+            } else {
+                self.broadcast(NetworkMessage::SyncRequest {
+                    from_height: self.finalized_height.saturating_add(1),
+                    max_blocks: 32,
+                });
+            }
         }
 
         // Finalize block once Commit quorum is achieved and origin header is verified
@@ -2031,6 +2058,7 @@ async fn handle_http_request(
             .finalized_blocks
             .values()
             .rev()
+            .take(MAX_RPC_BLOCKS_RETURNED)
             .map(block_summary)
             .collect();
         let payload = serde_json::to_string_pretty(&blocks).unwrap_or_else(|_| "[]".to_string());
@@ -2394,12 +2422,17 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     // 1. RPC HTTP server task
     {
         let rt = Arc::clone(&runtime);
+        let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_CONNS));
         tokio::spawn(async move {
             loop {
                 match rpc_listener.accept().await {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&rpc_sem).try_acquire_owned() else {
+                            continue;
+                        };
                         let rt_req = Arc::clone(&rt);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_http_request(stream, rt_req, false).await;
                         });
                     }
@@ -2415,12 +2448,17 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     // 2. Optional dedicated Prometheus /metrics server task
     if let Some(m_listener) = metrics_listener {
         let rt = Arc::clone(&runtime);
+        let metrics_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_CONNS));
         tokio::spawn(async move {
             loop {
                 match m_listener.accept().await {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&metrics_sem).try_acquire_owned() else {
+                            continue;
+                        };
                         let rt_req = Arc::clone(&rt);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_http_request(stream, rt_req, true).await;
                         });
                     }
@@ -3797,6 +3835,123 @@ mod daemon_tests {
         assert_eq!(persisted.height, 2);
         assert!(persisted.finalized_hash.is_none());
         assert!(persisted.validate_persisted(&model).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2p_static_identity_debug_redacts_private() {
+        let id = P2pStaticIdentity {
+            private: vec![0x42; 32],
+            public: vec![0x99; 32],
+            peer_id: PeerId("peer_test".into()),
+        };
+        let formatted = format!("{id:?}");
+        assert!(formatted.contains("REDACTED"));
+        assert!(!formatted.contains("66, 66"));
+    }
+
+    #[test]
+    fn commit_without_header_skips_signing_and_preserves_watermark() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let keys: Vec<KeyPair> = (0..4)
+            .map(|i| KeyPair::from_seed_bytes([i as u8; 32]))
+            .collect();
+        let validators: Vec<ValidatorInfo> = keys
+            .iter()
+            .map(|kp| ValidatorInfo {
+                address: kp.public_key().derive_address(),
+                voting_power: 100,
+                active: true,
+            })
+            .collect();
+        let model = QuorumModel::new(validators).unwrap();
+        let proposer = model.select_proposer_round_robin(1, 0).unwrap();
+        let block_hash = derive_candidate_block_hash(&chain_id, 1, 0, proposer, Hash256::ZERO);
+        let (mut runtime, dir) = build_test_runtime(
+            "commit_header_guard",
+            chain_id.clone(),
+            KeyPair::from_seed_bytes([0; 32]),
+            Some(model.clone()),
+            0,
+        );
+        runtime.proposed_rounds.insert((1, 0));
+
+        for phase in [VotePhase::Prepare, VotePhase::PreCommit] {
+            for kp in &keys[0..3] {
+                let vote = SignedConsensusVote::sign_with(
+                    ConsensusVote {
+                        chain_id: chain_id.clone(),
+                        height: 1,
+                        round: 0,
+                        phase,
+                        block_hash,
+                        voter: kp.public_key().derive_address(),
+                    },
+                    kp,
+                )
+                .unwrap();
+                runtime.hstate.record_vote(&model, vote).unwrap();
+            }
+        }
+        assert_eq!(runtime.hstate.round_state.precommitted_hash, Some(block_hash));
+        assert!(!runtime.verified_headers.contains_key(&(1, block_hash)));
+
+        runtime.progress_consensus();
+        assert_ne!(runtime.validator.watermark().last_phase, Some(VotePhase::Commit));
+        assert_eq!(
+            runtime
+                .hstate
+                .round_state
+                .vote_power_for(&model, VotePhase::Commit, block_hash)
+                .unwrap(),
+            0
+        );
+        assert!(runtime.halted_reason.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_snapshot_caps_finalized_blocks() {
+        let chain_id = ChainId::new("kyrax-local-devnet-0").unwrap();
+        let (mut runtime, dir) = build_test_runtime(
+            "status_block_cap",
+            chain_id.clone(),
+            KeyPair::from_seed_bytes([0; 32]),
+            None,
+            0,
+        );
+        let total = (MAX_RPC_BLOCKS_RETURNED + 20) as BlockHeight;
+        for h in 1..=total {
+            let hash = Hash256::from_bytes([h as u8; 32]);
+            let record = FinalizedBlockRecord {
+                height: h,
+                prev_block_hash: Hash256::ZERO,
+                round: 0,
+                header_round: 0,
+                proposer: Address::default(),
+                block_hash: hash,
+                commit_qc: QuorumCertificate {
+                    chain_id: chain_id.clone(),
+                    height: h,
+                    round: 0,
+                    phase: VotePhase::Commit,
+                    block_hash: hash,
+                    votes: Vec::new(),
+                },
+            };
+            runtime.finalized_blocks.insert(h, record);
+        }
+        runtime.finalized_height = total;
+
+        let status = runtime.status_snapshot();
+        assert_eq!(status.finalized_blocks.len(), MAX_RPC_BLOCKS_RETURNED);
+        assert_eq!(
+            status.finalized_blocks.first().map(|b| b.height),
+            Some(total - MAX_RPC_BLOCKS_RETURNED as BlockHeight + 1)
+        );
+        assert_eq!(status.finalized_blocks.last().map(|b| b.height), Some(total));
 
         let _ = fs::remove_dir_all(&dir);
     }

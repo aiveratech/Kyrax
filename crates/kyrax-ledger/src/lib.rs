@@ -9,6 +9,9 @@ use kyrax_types::Hash256;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Supported canonical block header format version.
+pub const SUPPORTED_BLOCK_HEADER_VERSION: u16 = 1;
+
 /// One step in a binary Merkle inclusion proof.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MerkleProofStep {
@@ -120,6 +123,18 @@ pub fn validate_block_continuity(
     parent_height: u64,
     candidate: &Block,
 ) -> Result<(), LedgerError> {
+    if candidate.header.version != SUPPORTED_BLOCK_HEADER_VERSION {
+        return Err(LedgerError::UnsupportedVersion {
+            expected: SUPPORTED_BLOCK_HEADER_VERSION,
+            actual: candidate.header.version,
+        });
+    }
+    if candidate.transactions.len() > kyrax_core::MAX_BLOCK_TXS {
+        return Err(LedgerError::TooManyTransactions {
+            max: kyrax_core::MAX_BLOCK_TXS,
+            actual: candidate.transactions.len(),
+        });
+    }
     let expected_height = parent_height
         .checked_add(1)
         .ok_or(LedgerError::HeightOverflow)?;
@@ -158,6 +173,10 @@ pub enum LedgerError {
     ParentHashMismatch,
     #[error("computed transactions Merkle root does not match header")]
     TransactionsRootMismatch,
+    #[error("unsupported block header version: expected {expected}, got {actual}")]
+    UnsupportedVersion { expected: u16, actual: u16 },
+    #[error("block exceeds max transactions: max {max}, got {actual}")]
+    TooManyTransactions { max: usize, actual: usize },
     #[error("core structure error: {0}")]
     Core(String),
 }
@@ -220,5 +239,32 @@ mod tests {
             transactions: Vec::new(),
         };
         assert!(validate_block_continuity(parent_hash, 1, &block).is_ok());
+    }
+
+    #[test]
+    fn validate_block_continuity_rejects_bad_version() {
+        let parent_hash = Hash256::from_bytes([0x11; 32]);
+        let tx_root = compute_merkle_root(&[]);
+        let block = Block {
+            header: BlockHeader {
+                version: 2,
+                chain_id: ChainId::new("kyrax-local-devnet-0").unwrap(),
+                height: 2,
+                round: 0,
+                timestamp_ms: 1_760_000_001_000,
+                parent_hash,
+                transactions_root: tx_root,
+                state_root: Hash256::ZERO,
+                proposer: Address::default(),
+            },
+            transactions: Vec::new(),
+        };
+        assert_eq!(
+            validate_block_continuity(parent_hash, 1, &block),
+            Err(LedgerError::UnsupportedVersion {
+                expected: SUPPORTED_BLOCK_HEADER_VERSION,
+                actual: 2,
+            })
+        );
     }
 }
