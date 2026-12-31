@@ -27,13 +27,13 @@ pub mod compact_qc;
 pub mod sim;
 pub mod view_change;
 
+#[cfg(feature = "bls-qc")]
+pub use compact_qc::RegistryBlsVerifier;
 pub use compact_qc::{
     AggregatedBlsSignature, AggregatedQuorumCertificate, BlsVerifier, CompactNewViewMessage,
     CompactViewChangeRef, SignerBitmap, BLS_SIG_MIN_SIG_LEN, DST_BLS_VIEW_CHANGE_V1,
     DST_BLS_VOTE_V1,
 };
-#[cfg(feature = "bls-qc")]
-pub use compact_qc::RegistryBlsVerifier;
 pub use view_change::{
     select_highest_qc, BlockProposal, NewViewMessage, RoundTimeoutDriver, SignedNewView,
     SignedProposal, SignedViewChange, ViewChangeMessage,
