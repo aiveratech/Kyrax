@@ -9,6 +9,7 @@
 //!   production operation while consensus remains unproven.
 
 pub mod daemon;
+pub mod mempool;
 pub mod metrics;
 
 pub use metrics::NodeMetrics;
