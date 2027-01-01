@@ -2114,13 +2114,18 @@ fn spawn_peer_connection_tasks(
 
 fn parse_rpc_address(value: &str) -> Option<Address> {
     let encoded = value.strip_prefix("kyx1_")?;
-    if encoded.len() != 64 { return None; }
+    if encoded.len() != 64 {
+        return None;
+    }
+
     let mut raw = [0u8; 32];
     for (index, byte) in raw.iter_mut().enumerate() {
         let start = index.checked_mul(2)?;
-        let pair = encoded.get(start..start.checked_add(2)?)?;
+        let end = start.checked_add(2)?;
+        let pair = encoded.get(start..end)?;
         *byte = u8::from_str_radix(pair, 16).ok()?;
     }
+
     Some(Address::from_bytes(raw))
 }
 
@@ -2175,23 +2180,53 @@ async fn handle_http_request(
         None => (raw_path, None),
     };
     let is_head = method == "HEAD";
-    let content_length = headers.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            value.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    }).unwrap_or(0);
-    if content_length > MAX_RPC_TX_BODY_BYTES {
-        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n").await;
+    let transfer_encoding_chunked = headers.lines().skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|encoding| encoding.trim().eq_ignore_ascii_case("chunked"))
+    });
+    if transfer_encoding_chunked {
+        let response = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let _ = stream.write_all(response).await;
         return;
     }
+
+    let content_length = if matches!(method, "GET" | "HEAD") {
+        0
+    } else {
+        headers
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    };
+    if content_length > MAX_RPC_TX_BODY_BYTES {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    }
+
     let required_len = header_end.saturating_add(content_length);
     while request.len() < required_len {
         let remaining = required_len - request.len();
         let mut chunk = vec![0u8; remaining.min(8192)];
-        let read = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await {
+        let read = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+        {
             Ok(Ok(n)) if n > 0 => n,
             _ => return,
         };
@@ -2211,14 +2246,37 @@ async fn handle_http_request(
                     {
                         Ok(encoded) => {
                             guard.broadcast(NetworkMessage::TransactionPayload(encoded));
-                            ("202 Accepted", "application/json", serde_json::json!({"accepted":true,"tx_hash":hash.to_string()}).to_string())
+                            (
+                                "202 Accepted",
+                                "application/json",
+                                serde_json::json!({
+                                    "accepted": true,
+                                    "tx_hash": hash.to_string(),
+                                })
+                                .to_string(),
+                            )
                         }
-                        Err(_) => ("500 Internal Server Error", "application/json", serde_json::json!({"error":"transaction encoding failed"}).to_string()),
+                        Err(_) => (
+                            "500 Internal Server Error",
+                            "application/json",
+                            serde_json::json!({
+                                "error": "transaction encoding failed",
+                            })
+                            .to_string(),
+                        ),
                     },
-                    Err(_) => ("400 Bad Request", "application/json", serde_json::json!({"error":"transaction rejected"}).to_string()),
+                    Err(_) => (
+                        "400 Bad Request",
+                        "application/json",
+                        serde_json::json!({"error": "transaction rejected"}).to_string(),
+                    ),
                 }
             }
-            Err(_) => ("400 Bad Request", "application/json", serde_json::json!({"error":"invalid transaction JSON"}).to_string()),
+            Err(_) => (
+                "400 Bad Request",
+                "application/json",
+                serde_json::json!({"error": "invalid transaction JSON"}).to_string(),
+            ),
         }
     } else if !matches!(method, "GET" | "HEAD") {
         (
@@ -2245,24 +2303,38 @@ async fn handle_http_request(
         ("200 OK", "application/json", payload)
     } else if path == "/api/v1/mempool" {
         let guard = runtime.lock().await;
-        let txs = guard.mempool.select_for_block(crate::mempool::DEFAULT_MAX_POOL_TXS);
+        let tx_hashes: Vec<String> = guard
+            .mempool
+            .select_for_block(64)
+            .into_iter()
+            .filter_map(|tx| tx.tx_hash().ok())
+            .map(|hash| hash.to_string())
+            .collect();
         let payload = serde_json::json!({
             "count": guard.mempool.len(),
             "total_bytes": guard.mempool.total_bytes(),
-            "transactions": txs,
+            "tx_hashes": tx_hashes,
         });
-        ("200 OK", "application/json", serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()))
+        (
+            "200 OK",
+            "application/json",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
+        )
     } else if let Some(encoded_address) = path.strip_prefix("/api/v1/accounts/") {
         match parse_rpc_address(encoded_address) {
             Some(address) => {
                 let guard = runtime.lock().await;
-                let account = guard.exec_state.accounts.get(&address).cloned().unwrap_or_else(AccountState::default);
+                let account = guard.exec_state.accounts.get(&address).cloned().unwrap_or_default();
                 let payload = serde_json::json!({
                     "address": address.to_string(),
                     "balance": account.balance.to_string(),
                     "nonce": account.nonce,
                 });
-                ("200 OK", "application/json", serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()))
+                (
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
+                )
             }
             None => ("400 Bad Request", "application/json", serde_json::json!({"error":"invalid account address"}).to_string()),
         }
