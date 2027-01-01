@@ -12,6 +12,7 @@ pub mod block_executor;
 pub mod daemon;
 pub mod mempool;
 pub mod metrics;
+pub mod state_store;
 
 pub use metrics::NodeMetrics;
 
