@@ -49,15 +49,19 @@ pub enum StateStoreError {
 }
 
 fn block_key(height: BlockHeight) -> Vec<u8> {
-    height.to_be_bytes().to_vec()
+    let mut key = Vec::with_capacity(18);
+    key.extend_from_slice(b"exec_body:");
+    key.extend_from_slice(&height.to_be_bytes());
+    key
 }
 
 /// Atomically persists a finalized canonical block body, updated account state, and tip metadata.
-pub fn persist_finalized_block(
-    store: &mut dyn StorageBackend,
+/// Builds atomic `BatchOp` entries for a finalized canonical block body, account snapshot,
+/// and tip metadata so callers can merge them with consensus/watermark writes in one batch.
+pub fn block_state_batch_ops(
     block: &Block,
     next_state: &DeterministicState,
-) -> Result<(), StateStoreError> {
+) -> Result<Vec<BatchOp>, StateStoreError> {
     let block_bytes =
         bincode::serialize(block).map_err(|e| StateStoreError::Serialization(e.to_string()))?;
     let snapshot = PersistedAccounts {
@@ -67,7 +71,7 @@ pub fn persist_finalized_block(
         bincode::serialize(&snapshot).map_err(|e| StateStoreError::Serialization(e.to_string()))?;
     let state_root = next_state.state_root();
 
-    store.apply_batch(vec![
+    Ok(vec![
         BatchOp::Put {
             namespace: StorageNamespace::Blocks,
             key: block_key(block.header.height),
@@ -88,7 +92,17 @@ pub fn persist_finalized_block(
             key: LATEST_STATE_ROOT_KEY.to_vec(),
             value: state_root.as_bytes().to_vec(),
         },
-    ])?;
+    ])
+}
+
+/// Atomically persists a finalized canonical block body, updated account state, and tip metadata.
+pub fn persist_finalized_block(
+    store: &mut dyn StorageBackend,
+    block: &Block,
+    next_state: &DeterministicState,
+) -> Result<(), StateStoreError> {
+    let ops = block_state_batch_ops(block, next_state)?;
+    store.apply_batch(ops)?;
     Ok(())
 }
 

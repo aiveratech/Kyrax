@@ -11,6 +11,7 @@
 //!
 //! NOTE: Local devnet research prototype (`RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE`).
 
+use crate::block_executor::{validate_and_execute_block, ExecutedBlock};
 use crate::mempool::{MempoolConfig, TransactionPool, DEFAULT_MAX_TX_BYTES};
 use crate::{
     bootstrap_node, GenesisConfig, GenesisValidator, NodeConfig, NodeError, NodeMetrics,
@@ -68,6 +69,7 @@ const MAX_RPC_BLOCKS_RETURNED: usize = 128;
 const MAX_HTTP_REQUESTS_PER_SEC: u32 = 60;
 const MAX_TRACKED_HTTP_IPS: usize = 256;
 const MAX_RPC_TX_BODY_BYTES: usize = 64 * 1024;
+const MAX_P2P_BLOCK_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const MAX_INBOUND_EVENT_QUEUE: usize = 1024;
 const RATE_LIMIT_PRUNE_INTERVAL_MS: u64 = 1_000;
@@ -782,6 +784,7 @@ struct NodeRuntime {
     config: NodeConfig,
     mempool: TransactionPool,
     exec_state: DeterministicState,
+    verified_block_bodies: BTreeMap<(BlockHeight, Hash256), ExecutedBlock>,
     p2p_identity: P2pStaticIdentity,
     p2p_listen_addr: SocketAddr,
     rpc_listen_addr: SocketAddr,
@@ -1600,6 +1603,8 @@ impl NodeRuntime {
         self.signed_phases.retain(|(h, _, _)| *h >= next_height);
         self.active_proposals.retain(|(h, _), _| *h >= next_height);
         self.verified_headers.retain(|(h, _), _| *h >= next_height);
+        self.verified_block_bodies
+            .retain(|(h, _), _| *h >= next_height);
         self.active_votes.retain(|(h, _, _), _| *h >= next_height);
         self.view_change_pool.retain(|(h, _), _| *h >= next_height);
         self.sent_view_changes.retain(|(h, _)| *h >= next_height);
@@ -2042,9 +2047,46 @@ impl NodeRuntime {
                     Err(_) => self.rejected_invalid_messages += 1,
                 }
             }
+            NetworkMessage::BlockBody {
+                height,
+                block_hash,
+                encoded_block,
+            } => {
+                if encoded_block.len() > MAX_P2P_BLOCK_BODY_BYTES {
+                    self.rejected_invalid_messages += 1;
+                    return;
+                }
+                if height != self.finalized_height.saturating_add(1) {
+                    self.rejected_stale_messages += 1;
+                    return;
+                }
+                let decoded = bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .with_limit(MAX_P2P_BLOCK_BODY_BYTES as u64)
+                    .deserialize::<kyrax_core::Block>(&encoded_block);
+                let Ok(block) = decoded else {
+                    self.rejected_invalid_messages += 1;
+                    return;
+                };
+                let parent_hash = self.prev_finalized_hash();
+                match validate_and_execute_block(
+                    &self.config.chain_id,
+                    parent_hash,
+                    self.finalized_height,
+                    &self.exec_state,
+                    &block,
+                ) {
+                    Ok(executed) if executed.header_hash == block_hash => {
+                        self.verified_block_bodies
+                            .insert((height, block_hash), executed);
+                    }
+                    _ => {
+                        self.rejected_invalid_messages += 1;
+                    }
+                }
+            }
             NetworkMessage::Handshake { .. }
             | NetworkMessage::NewTransactionHash(_)
-            | NetworkMessage::BlockBody { .. }
             | NetworkMessage::NewBlockHash { .. } => {}
         }
     }
@@ -2683,6 +2725,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         config: cfg.clone(),
         mempool: TransactionPool::new(MempoolConfig::new(cfg.chain_id.clone())),
         exec_state: DeterministicState::with_chain_id(cfg.chain_id.clone()),
+        verified_block_bodies: BTreeMap::new(),
         p2p_identity: p2p_identity.clone(),
         p2p_listen_addr,
         rpc_listen_addr,
@@ -3294,6 +3337,7 @@ mod daemon_tests {
             config,
             mempool: TransactionPool::new(MempoolConfig::new(chain_id.clone())),
             exec_state: DeterministicState::with_chain_id(chain_id.clone()),
+            verified_block_bodies: BTreeMap::new(),
             p2p_identity,
             p2p_listen_addr: "127.0.0.1:26656".parse().unwrap(),
             rpc_listen_addr: "127.0.0.1:26657".parse().unwrap(),
