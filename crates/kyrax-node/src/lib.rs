@@ -8,6 +8,7 @@
 //! - `ProductionValidator` refuses startup without an external `HsmProvider` AND refuses
 //!   production operation while consensus remains unproven.
 
+pub mod block_executor;
 pub mod daemon;
 pub mod mempool;
 pub mod metrics;
