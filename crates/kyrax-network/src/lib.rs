@@ -30,7 +30,7 @@ pub struct PeerId(pub String);
 /// Versioned wire message taxonomy.
 ///
 /// Compatibility strategy: payloads use non-self-describing `bincode` fixint encoding.
-/// Incompatible layout changes MUST bump `PROTOCOL_VERSION` (currently `2`) so nodes fail
+/// Incompatible layout changes MUST bump `PROTOCOL_VERSION` (currently `3`) so nodes fail
 /// closed during the post-Noise `Handshake` with `NetworkError::ProtocolVersionMismatch`.
 /// Devnet upgrades across protocol versions require a coordinated restart; rolling mixed-version
 /// upgrades are unsupported until a self-describing envelope format is adopted.
@@ -47,6 +47,14 @@ pub enum NetworkMessage {
     },
     PeerList(Vec<String>),
     NewTransactionHash(Hash256),
+    /// Bounded canonical bincode-encoded `SignedTransaction` payload (protocol v3).
+    TransactionPayload(Vec<u8>),
+    /// Bounded canonical bincode-encoded `Block` envelope for height/hash (protocol v3).
+    BlockBody {
+        height: BlockHeight,
+        block_hash: Hash256,
+        encoded_block: Vec<u8>,
+    },
     NewBlockHash {
         height: BlockHeight,
         block_hash: Hash256,

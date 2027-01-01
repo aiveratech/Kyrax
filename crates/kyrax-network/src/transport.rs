@@ -36,7 +36,7 @@ use tokio::time::timeout;
 /// Current wire protocol version validated during encrypted post-Noise handshake.
 /// v2: header-bound `SyncResponse` (`header_round`, `prev_block_hash`, `proposer`) and
 /// `BlockProposal` (`prev_block_hash`, `header_round`, `header_proposer`).
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Noise XX cipher suite using standard peer-reviewed primitives (Curve25519, ChaCha20-Poly1305, SHA-256).
 pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";

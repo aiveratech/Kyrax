@@ -2021,6 +2021,8 @@ impl NodeRuntime {
             }
             NetworkMessage::Handshake { .. }
             | NetworkMessage::NewTransactionHash(_)
+            | NetworkMessage::TransactionPayload(_)
+            | NetworkMessage::BlockBody { .. }
             | NetworkMessage::NewBlockHash { .. } => {}
         }
     }
