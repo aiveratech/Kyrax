@@ -11,18 +11,18 @@
 //!
 //! NOTE: Local devnet research prototype (`RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE`).
 
+use crate::mempool::{MempoolConfig, TransactionPool, DEFAULT_MAX_TX_BYTES};
 use crate::{
     bootstrap_node, GenesisConfig, GenesisValidator, NodeConfig, NodeError, NodeMetrics,
     DEFAULT_VALIDATOR_KEY_FILE,
 };
 use bincode::Options;
-use crate::mempool::{MempoolConfig, TransactionPool, DEFAULT_MAX_TX_BYTES};
-use kyrax_execution::{AccountState, DeterministicState};
 use kyrax_consensus::{
     HeightConsensusState, QuorumCertificate, QuorumModel, RoundTimeoutDriver, SignedConsensusVote,
     SignedNewView, SignedProposal, SignedViewChange, VotePhase, CONSENSUS_MATURITY_STATUS,
 };
 use kyrax_cryptography::sha256_domain;
+use kyrax_execution::DeterministicState;
 use kyrax_network::{
     derive_peer_id, dial_noise_tcp, generate_noise_static_keypair, FutureMessageBuffer,
     NetworkError, NetworkMessage, NoiseTcpConnection, NoiseTcpListener, PeerId, PeerRateLimiter,
@@ -2154,24 +2154,29 @@ async fn handle_http_request(
     let mut request = Vec::with_capacity(2048);
     let header_end = loop {
         if request.len() > MAX_HTTP_HEADER_BYTES {
-            let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n").await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n")
+                .await;
             return;
         }
         if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
         let mut chunk = [0u8; 2048];
-        let read = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await {
+        let read = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await
+        {
             Ok(Ok(n)) if n > 0 => n,
             _ => return,
         };
         request.extend_from_slice(&chunk[..read]);
     };
     if header_end > MAX_HTTP_HEADER_BYTES {
-        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n").await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n")
+            .await;
         return;
     }
-    let headers = String::from_utf8_lossy(&request[..header_end]);
+    let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
     let mut parts = headers.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
@@ -2190,7 +2195,8 @@ async fn handle_http_request(
                 .any(|encoding| encoding.trim().eq_ignore_ascii_case("chunked"))
     });
     if transfer_encoding_chunked {
-        let response = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let response =
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         let _ = stream.write_all(response).await;
         return;
     }
@@ -2213,9 +2219,7 @@ async fn handle_http_request(
     };
     if content_length > MAX_RPC_TX_BODY_BYTES {
         let _ = stream
-            .write_all(
-                b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n",
-            )
+            .write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n")
             .await;
         return;
     }
@@ -2224,8 +2228,7 @@ async fn handle_http_request(
     while request.len() < required_len {
         let remaining = required_len - request.len();
         let mut chunk = vec![0u8; remaining.min(8192)];
-        let read = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
-            .await
+        let read = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await
         {
             Ok(Ok(n)) if n > 0 => n,
             _ => return,
@@ -2324,7 +2327,12 @@ async fn handle_http_request(
         match parse_rpc_address(encoded_address) {
             Some(address) => {
                 let guard = runtime.lock().await;
-                let account = guard.exec_state.accounts.get(&address).cloned().unwrap_or_default();
+                let account = guard
+                    .exec_state
+                    .accounts
+                    .get(&address)
+                    .cloned()
+                    .unwrap_or_default();
                 let payload = serde_json::json!({
                     "address": address.to_string(),
                     "balance": account.balance.to_string(),
@@ -2336,7 +2344,11 @@ async fn handle_http_request(
                     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
                 )
             }
-            None => ("400 Bad Request", "application/json", serde_json::json!({"error":"invalid account address"}).to_string()),
+            None => (
+                "400 Bad Request",
+                "application/json",
+                serde_json::json!({"error":"invalid account address"}).to_string(),
+            ),
         }
     } else if path == "/api/v1/blocks" {
         let (limit, offset) = parse_blocks_pagination(query);
