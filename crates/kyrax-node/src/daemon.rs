@@ -608,6 +608,7 @@ fn verify_canonical_header(
     ) == header.block_hash
 }
 
+#[cfg(test)]
 fn save_finalized_block_with_watermark(
     store: &mut dyn StorageBackend,
     record: &FinalizedBlockRecord,
