@@ -13,6 +13,7 @@
 
 use crate::block_executor::{validate_and_execute_block, ExecutedBlock};
 use crate::mempool::{MempoolConfig, TransactionPool, DEFAULT_MAX_TX_BYTES};
+use crate::state_store::block_state_batch_ops;
 use crate::{
     bootstrap_node, GenesisConfig, GenesisValidator, NodeConfig, NodeError, NodeMetrics,
     DEFAULT_VALIDATOR_KEY_FILE,
@@ -613,6 +614,16 @@ fn save_finalized_block_with_watermark(
     next_height_state: &HeightConsensusState,
     watermark: Option<&SigningWatermark>,
 ) -> Result<(), NodeError> {
+    save_finalized_block_with_execution(store, record, next_height_state, watermark, None)
+}
+
+fn save_finalized_block_with_execution(
+    store: &mut dyn StorageBackend,
+    record: &FinalizedBlockRecord,
+    next_height_state: &HeightConsensusState,
+    watermark: Option<&SigningWatermark>,
+    executed: Option<&ExecutedBlock>,
+) -> Result<(), NodeError> {
     let encoded = bincode::serialize(record).map_err(|e| NodeError::StorageError(e.to_string()))?;
     let next_height_bytes = next_height_state
         .to_bytes()
@@ -651,6 +662,24 @@ fn save_finalized_block_with_watermark(
             key: VALIDATOR_WATERMARK_KEY.to_vec(),
             value: wm_bytes,
         });
+    }
+    if let Some(exec) = executed {
+        let exec_ops = block_state_batch_ops(&exec.block, &exec.next_state)
+            .map_err(|e| NodeError::StorageError(e.to_string()))?;
+        for op in exec_ops {
+            let is_shared_meta = matches!(
+                &op,
+                BatchOp::Put {
+                    namespace: StorageNamespace::Metadata,
+                    key,
+                    ..
+                } if key.as_slice() == kyrax_storage::LATEST_HEIGHT_KEY
+                    || key.as_slice() == kyrax_storage::LATEST_STATE_ROOT_KEY
+            );
+            if !is_shared_meta {
+                ops.push(op);
+            }
+        }
     }
     store
         .apply_batch(ops)
@@ -1575,11 +1604,27 @@ impl NodeRuntime {
         }
         let next_height = height + 1;
         let next_hstate = HeightConsensusState::new(self.config.chain_id.clone(), next_height);
-        if let Err(err) =
-            save_finalized_block_with_watermark(&mut self.store, &record, &next_hstate, watermark)
-        {
+        let executed_block = self
+            .verified_block_bodies
+            .get(&(height, record.block_hash))
+            .cloned();
+        if let Err(err) = save_finalized_block_with_execution(
+            &mut self.store,
+            &record,
+            &next_hstate,
+            watermark,
+            executed_block.as_ref(),
+        ) {
             self.halt_consensus(format!("persist finalized block: {err}"));
             return false;
+        }
+        if let Some(exec) = executed_block {
+            let committed_hashes: Vec<Hash256> = exec.receipts.iter().map(|r| r.tx_hash).collect();
+            self.mempool.remove_committed(&committed_hashes);
+            for (addr, acct) in &exec.next_state.accounts {
+                self.mempool.prune_below_nonce(*addr, acct.nonce);
+            }
+            self.exec_state = exec.next_state;
         }
         let sync_msg = broadcast_sync.then(|| NetworkMessage::SyncResponse {
             height,
