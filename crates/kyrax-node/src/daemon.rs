@@ -1183,11 +1183,12 @@ impl NodeRuntime {
                                         .with_limit(MAX_P2P_BLOCK_BODY_BYTES as u64)
                                         .serialize(&executed.block)
                                     {
+                                        let body_hash = executed.header_hash;
                                         self.verified_block_bodies
                                             .insert((height, header.block_hash), executed);
                                         self.broadcast(NetworkMessage::BlockBody {
                                             height,
-                                            block_hash: header.block_hash,
+                                            block_hash: body_hash,
                                             encoded_block,
                                         });
                                     }
@@ -2152,8 +2153,15 @@ impl NodeRuntime {
                     &block,
                 ) {
                     Ok(executed) if executed.header_hash == block_hash => {
+                        let consensus_hash = derive_candidate_block_hash(
+                            &self.config.chain_id,
+                            height,
+                            executed.block.header.round,
+                            executed.block.header.proposer,
+                            executed.block.header.parent_hash,
+                        );
                         self.verified_block_bodies
-                            .insert((height, block_hash), executed);
+                            .insert((height, consensus_hash), executed);
                     }
                     _ => {
                         self.rejected_invalid_messages += 1;
