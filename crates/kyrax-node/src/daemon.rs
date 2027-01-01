@@ -16,6 +16,8 @@ use crate::{
     DEFAULT_VALIDATOR_KEY_FILE,
 };
 use bincode::Options;
+use crate::mempool::{MempoolConfig, TransactionPool, DEFAULT_MAX_TX_BYTES};
+use kyrax_execution::{AccountState, DeterministicState};
 use kyrax_consensus::{
     HeightConsensusState, QuorumCertificate, QuorumModel, RoundTimeoutDriver, SignedConsensusVote,
     SignedNewView, SignedProposal, SignedViewChange, VotePhase, CONSENSUS_MATURITY_STATUS,
@@ -65,6 +67,8 @@ const MAX_CONCURRENT_RPC_CONNS: usize = 64;
 const MAX_RPC_BLOCKS_RETURNED: usize = 128;
 const MAX_HTTP_REQUESTS_PER_SEC: u32 = 60;
 const MAX_TRACKED_HTTP_IPS: usize = 256;
+const MAX_RPC_TX_BODY_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const MAX_INBOUND_EVENT_QUEUE: usize = 1024;
 const RATE_LIMIT_PRUNE_INTERVAL_MS: u64 = 1_000;
 const RATE_LIMIT_WINDOW_TTL_SEC: u64 = 60;
@@ -776,6 +780,8 @@ enum InboundEvent {
 
 struct NodeRuntime {
     config: NodeConfig,
+    mempool: TransactionPool,
+    exec_state: DeterministicState,
     p2p_identity: P2pStaticIdentity,
     p2p_listen_addr: SocketAddr,
     rpc_listen_addr: SocketAddr,
@@ -2019,9 +2025,25 @@ impl NodeRuntime {
                     }
                 }
             }
+            NetworkMessage::TransactionPayload(bytes) => {
+                if bytes.len() > DEFAULT_MAX_TX_BYTES {
+                    self.rejected_invalid_messages += 1;
+                    return;
+                }
+                let decoded = bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .with_limit(DEFAULT_MAX_TX_BYTES as u64)
+                    .deserialize::<kyrax_core::SignedTransaction>(&bytes);
+                match decoded {
+                    Ok(tx) => match self.mempool.insert(tx) {
+                        Ok(_) => self.broadcast(NetworkMessage::TransactionPayload(bytes)),
+                        Err(_) => self.rejected_invalid_messages += 1,
+                    },
+                    Err(_) => self.rejected_invalid_messages += 1,
+                }
+            }
             NetworkMessage::Handshake { .. }
             | NetworkMessage::NewTransactionHash(_)
-            | NetworkMessage::TransactionPayload(_)
             | NetworkMessage::BlockBody { .. }
             | NetworkMessage::NewBlockHash { .. } => {}
         }
@@ -2090,6 +2112,18 @@ fn spawn_peer_connection_tasks(
     });
 }
 
+fn parse_rpc_address(value: &str) -> Option<Address> {
+    let encoded = value.strip_prefix("kyx1_")?;
+    if encoded.len() != 64 { return None; }
+    let mut raw = [0u8; 32];
+    for (index, byte) in raw.iter_mut().enumerate() {
+        let start = index.checked_mul(2)?;
+        let pair = encoded.get(start..start.checked_add(2)?)?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(Address::from_bytes(raw))
+}
+
 async fn handle_http_request(
     mut stream: tokio::net::TcpStream,
     peer_ip: IpAddr,
@@ -2112,13 +2146,28 @@ async fn handle_http_request(
         return;
     }
 
-    let mut buf = [0u8; 2048];
-    let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => n,
-        _ => return,
+    let mut request = Vec::with_capacity(2048);
+    let header_end = loop {
+        if request.len() > MAX_HTTP_HEADER_BYTES {
+            let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n").await;
+            return;
+        }
+        if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let mut chunk = [0u8; 2048];
+        let read = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return,
+        };
+        request.extend_from_slice(&chunk[..read]);
     };
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let mut parts = req_str.lines().next().unwrap_or("").split_whitespace();
+    if header_end > MAX_HTTP_HEADER_BYTES {
+        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n").await;
+        return;
+    }
+    let headers = String::from_utf8_lossy(&request[..header_end]);
+    let mut parts = headers.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
     let (path, query) = match raw_path.split_once('?') {
@@ -2126,8 +2175,52 @@ async fn handle_http_request(
         None => (raw_path, None),
     };
     let is_head = method == "HEAD";
+    let content_length = headers.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    }).unwrap_or(0);
+    if content_length > MAX_RPC_TX_BODY_BYTES {
+        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n").await;
+        return;
+    }
+    let required_len = header_end.saturating_add(content_length);
+    while request.len() < required_len {
+        let remaining = required_len - request.len();
+        let mut chunk = vec![0u8; remaining.min(8192)];
+        let read = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return,
+        };
+        request.extend_from_slice(&chunk[..read]);
+    }
+    let request_body = &request[header_end..required_len];
 
-    let (status_code, content_type, body) = if !matches!(method, "GET" | "HEAD") {
+    let (status_code, content_type, body) = if method == "POST" && path == "/api/v1/transactions" {
+        match serde_json::from_slice::<kyrax_core::SignedTransaction>(request_body) {
+            Ok(tx) => {
+                let mut guard = runtime.lock().await;
+                match guard.mempool.insert(tx.clone()) {
+                    Ok(hash) => match bincode::DefaultOptions::new()
+                        .with_fixint_encoding()
+                        .with_limit(DEFAULT_MAX_TX_BYTES as u64)
+                        .serialize(&tx)
+                    {
+                        Ok(encoded) => {
+                            guard.broadcast(NetworkMessage::TransactionPayload(encoded));
+                            ("202 Accepted", "application/json", serde_json::json!({"accepted":true,"tx_hash":hash.to_string()}).to_string())
+                        }
+                        Err(_) => ("500 Internal Server Error", "application/json", serde_json::json!({"error":"transaction encoding failed"}).to_string()),
+                    },
+                    Err(_) => ("400 Bad Request", "application/json", serde_json::json!({"error":"transaction rejected"}).to_string()),
+                }
+            }
+            Err(_) => ("400 Bad Request", "application/json", serde_json::json!({"error":"invalid transaction JSON"}).to_string()),
+        }
+    } else if !matches!(method, "GET" | "HEAD") {
         (
             "405 Method Not Allowed",
             "application/json",
@@ -2150,6 +2243,29 @@ async fn handle_http_request(
         let payload = serde_json::to_string_pretty(&guard.status_snapshot())
             .unwrap_or_else(|_| "{}".to_string());
         ("200 OK", "application/json", payload)
+    } else if path == "/api/v1/mempool" {
+        let guard = runtime.lock().await;
+        let txs = guard.mempool.select_for_block(crate::mempool::DEFAULT_MAX_POOL_TXS);
+        let payload = serde_json::json!({
+            "count": guard.mempool.len(),
+            "total_bytes": guard.mempool.total_bytes(),
+            "transactions": txs,
+        });
+        ("200 OK", "application/json", serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()))
+    } else if let Some(encoded_address) = path.strip_prefix("/api/v1/accounts/") {
+        match parse_rpc_address(encoded_address) {
+            Some(address) => {
+                let guard = runtime.lock().await;
+                let account = guard.exec_state.accounts.get(&address).cloned().unwrap_or_else(AccountState::default);
+                let payload = serde_json::json!({
+                    "address": address.to_string(),
+                    "balance": account.balance.to_string(),
+                    "nonce": account.nonce,
+                });
+                ("200 OK", "application/json", serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()))
+            }
+            None => ("400 Bad Request", "application/json", serde_json::json!({"error":"invalid account address"}).to_string()),
+        }
     } else if path == "/api/v1/blocks" {
         let (limit, offset) = parse_blocks_pagination(query);
         let guard = runtime.lock().await;
@@ -2481,6 +2597,8 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
 
     let runtime = Arc::new(AsyncMutex::new(NodeRuntime {
         config: cfg.clone(),
+        mempool: TransactionPool::new(MempoolConfig::new(cfg.chain_id.clone())),
+        exec_state: DeterministicState::with_chain_id(cfg.chain_id.clone()),
         p2p_identity: p2p_identity.clone(),
         p2p_listen_addr,
         rpc_listen_addr,
@@ -3086,9 +3204,12 @@ mod daemon_tests {
             private: p2p_kp.private,
             public: p2p_kp.public,
         };
-        let config = NodeConfig::local_devnet_default("val-1").unwrap();
+        let mut config = NodeConfig::local_devnet_default("val-1").unwrap();
+        config.chain_id = chain_id.clone();
         let runtime = NodeRuntime {
             config,
+            mempool: TransactionPool::new(MempoolConfig::new(chain_id.clone())),
+            exec_state: DeterministicState::with_chain_id(chain_id.clone()),
             p2p_identity,
             p2p_listen_addr: "127.0.0.1:26656".parse().unwrap(),
             rpc_listen_addr: "127.0.0.1:26657".parse().unwrap(),
