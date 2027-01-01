@@ -11,7 +11,9 @@
 //!
 //! NOTE: Local devnet research prototype (`RESEARCH_PROTOTYPE_NOT_PRODUCTION_SAFE`).
 
-use crate::block_executor::{validate_and_execute_block, ExecutedBlock};
+use crate::block_executor::{
+    build_candidate_block, validate_and_execute_block, BlockBuildParams, ExecutedBlock,
+};
 use crate::mempool::{MempoolConfig, TransactionPool, DEFAULT_MAX_TX_BYTES};
 use crate::state_store::block_state_batch_ops;
 use crate::{
@@ -1163,6 +1165,33 @@ impl NodeRuntime {
                                     .insert((height, header.block_hash), header.clone());
                                 self.active_proposals
                                     .insert((height, round), (signed_prop.clone(), header.clone()));
+                                let built_body = build_candidate_block(
+                                    BlockBuildParams {
+                                        chain_id: self.config.chain_id.clone(),
+                                        parent_hash: header.prev_block_hash,
+                                        parent_height: self.finalized_height,
+                                        round: header.header_round,
+                                        timestamp_ms: now,
+                                        proposer: header.header_proposer,
+                                    },
+                                    &self.exec_state,
+                                    self.mempool.select_for_block(kyrax_core::MAX_BLOCK_TXS),
+                                );
+                                if let Ok(executed) = built_body {
+                                    if let Ok(encoded_block) = bincode::DefaultOptions::new()
+                                        .with_fixint_encoding()
+                                        .with_limit(MAX_P2P_BLOCK_BODY_BYTES as u64)
+                                        .serialize(&executed.block)
+                                    {
+                                        self.verified_block_bodies
+                                            .insert((height, header.block_hash), executed);
+                                        self.broadcast(NetworkMessage::BlockBody {
+                                            height,
+                                            block_hash: header.block_hash,
+                                            encoded_block,
+                                        });
+                                    }
+                                }
                                 self.broadcast(NetworkMessage::BlockProposal {
                                     proposal: signed_prop,
                                     prev_block_hash: header.prev_block_hash,
