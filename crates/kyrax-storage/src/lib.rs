@@ -25,6 +25,7 @@ pub const LATEST_STATE_ROOT_KEY: &[u8] = b"meta:latest_state_root";
 pub const VALIDATOR_WATERMARK_KEY: &[u8] = b"validator:signing_watermark";
 pub const CONSENSUS_HEIGHT_STATE_KEY: &[u8] = b"consensus:height_state";
 pub const CONSENSUS_HEADER_META_KEY: &[u8] = b"consensus:header_meta";
+pub const GENESIS_IDENTITY_KEY: &[u8] = b"meta:genesis_identity";
 
 const FILE_MAGIC: &[u8; 8] = b"KYXSTG01";
 const CHECKSUM_LEN: usize = 32;
@@ -152,6 +153,11 @@ pub struct AtomicFileStorage {
 }
 
 impl AtomicFileStorage {
+    /// Returns true only when the persisted key-value snapshot contains no records.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Opens an existing snapshot file (failing closed on corruption) or creates an empty store.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
@@ -357,6 +363,24 @@ mod tests {
             .get(StorageNamespace::AccountState, b"k1")
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn atomic_file_storage_reports_empty_only_before_first_record() {
+        let path = unique_temp_path("empty_check");
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        assert!(store.is_empty());
+
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: GENESIS_IDENTITY_KEY.to_vec(),
+                value: b"genesis-hash".to_vec(),
+            }])
+            .unwrap();
+        assert!(!store.is_empty());
+
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

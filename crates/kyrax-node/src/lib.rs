@@ -227,6 +227,19 @@ pub fn bootstrap_node_with_hsm(
     persistent_key: Option<KeyPair>,
     hsm_provider: Option<Box<dyn HsmProvider>>,
 ) -> Result<(AtomicFileStorage, ValidatorNode), NodeError> {
+    bootstrap_node_with_genesis_identity(config, persistent_key, hsm_provider, None, false)
+}
+
+/// Bootstraps storage only after enforcing the configured genesis identity.
+/// The daemon uses this entry point so the genesis pin is checked before validator
+/// construction can restore persisted signing watermark state.
+pub(crate) fn bootstrap_node_with_genesis_identity(
+    config: &NodeConfig,
+    persistent_key: Option<KeyPair>,
+    hsm_provider: Option<Box<dyn HsmProvider>>,
+    genesis_hash: Option<&str>,
+    enforce_genesis_identity: bool,
+) -> Result<(AtomicFileStorage, ValidatorNode), NodeError> {
     if config.validator_mode == ValidatorRunMode::ProductionValidator || !config.simulated_mode {
         let provider = hsm_provider.ok_or(NodeError::MissingHsmProvider)?;
         // Validate external HSM configuration before refusing unproven consensus
@@ -237,8 +250,11 @@ pub fn bootstrap_node_with_hsm(
 
     let data_dir = config.data_dir.as_ref().ok_or(NodeError::MissingDataDir)?;
     let store_path = data_dir.join(DEFAULT_NODE_STORE_FILE);
-    let store =
+    let mut store =
         AtomicFileStorage::open(&store_path).map_err(|e| NodeError::StorageError(e.to_string()))?;
+    if enforce_genesis_identity {
+        crate::daemon::ensure_genesis_identity(&mut store, genesis_hash)?;
+    }
 
     let key_manager: Box<dyn KeyManager> = match config.validator_mode {
         ValidatorRunMode::PersistentDevnet => {
@@ -436,6 +452,52 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn genesis_identity_is_checked_before_validator_state_restore() {
+        use kyrax_storage::{
+            AtomicFileStorage, BatchOp, StorageBackend, StorageNamespace, GENESIS_IDENTITY_KEY,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "kyrax_genesis_preflight_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let store_path = data_dir.join(DEFAULT_NODE_STORE_FILE);
+        let mut store = AtomicFileStorage::open(&store_path).unwrap();
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: GENESIS_IDENTITY_KEY.to_vec(),
+                value: b"pinned-genesis".to_vec(),
+            }])
+            .unwrap();
+        drop(store);
+
+        let mut config = NodeConfig::local_devnet_default("val-preflight").unwrap();
+        config.data_dir = Some(data_dir.clone());
+        config.validator_mode = ValidatorRunMode::PersistentDevnet;
+        config.key_file = None;
+
+        let result = bootstrap_node_with_genesis_identity(
+            &config,
+            None,
+            None,
+            Some("different-genesis"),
+            true,
+        );
+        assert!(matches!(result, Err(NodeError::InvalidGenesis(_))));
+
+        fs::remove_dir_all(&data_dir).unwrap();
     }
 
     #[test]

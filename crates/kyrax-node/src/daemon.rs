@@ -34,7 +34,7 @@ use kyrax_network::{
 };
 use kyrax_storage::{
     AtomicFileStorage, BatchOp, StorageBackend, StorageNamespace, CONSENSUS_HEADER_META_KEY,
-    CONSENSUS_HEIGHT_STATE_KEY, VALIDATOR_WATERMARK_KEY,
+    CONSENSUS_HEIGHT_STATE_KEY, GENESIS_IDENTITY_KEY, VALIDATOR_WATERMARK_KEY,
 };
 use kyrax_types::{Address, BlockHeight, ChainId, Hash256, Round};
 use kyrax_validator::{SigningWatermark, ValidatorError, ValidatorNode};
@@ -485,6 +485,50 @@ fn serialize_verified_headers(
         .map(|((_, hash), header)| (*hash, header.clone()))
         .collect();
     bincode::serialize(&entries).map_err(|e| NodeError::StorageError(e.to_string()))
+}
+
+/// Pins a node's durable store to exactly one canonical genesis identity.
+pub(crate) fn ensure_genesis_identity(
+    store: &mut AtomicFileStorage,
+    genesis_hash: Option<&str>,
+) -> Result<(), NodeError> {
+    let stored = store
+        .get(StorageNamespace::Metadata, GENESIS_IDENTITY_KEY)
+        .map_err(|e| NodeError::StorageError(e.to_string()))?;
+
+    match (genesis_hash, stored) {
+        (Some(expected), Some(bytes)) => {
+            let actual = std::str::from_utf8(&bytes).map_err(|_| {
+                NodeError::StorageError("stored genesis identity is not valid UTF-8".into())
+            })?;
+            if actual != expected {
+                return Err(NodeError::InvalidGenesis(
+                    "genesis identity does not match the identity pinned in persistent storage"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
+        (Some(expected), None) => {
+            if !store.is_empty() {
+                return Err(NodeError::InvalidGenesis(
+                    "persistent storage has records but no genesis identity; refusing implicit migration"
+                        .into(),
+                ));
+            }
+            store
+                .apply_batch(vec![BatchOp::Put {
+                    namespace: StorageNamespace::Metadata,
+                    key: GENESIS_IDENTITY_KEY.to_vec(),
+                    value: expected.as_bytes().to_vec(),
+                }])
+                .map_err(|e| NodeError::StorageError(e.to_string()))
+        }
+        (None, Some(_)) => Err(NodeError::InvalidGenesis(
+            "persistent storage is pinned to a genesis, but no genesis file is configured".into(),
+        )),
+        (None, None) => Ok(()),
+    }
 }
 
 fn save_height_state_and_headers(
@@ -2585,7 +2629,32 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
         }
     }
 
-    let (store, validator) = bootstrap_node(&cfg, None)?;
+    // Parse and validate genesis before bootstrap can restore any persisted validator state.
+    let genesis_config = match &cfg.genesis_file {
+        Some(path) => {
+            let genesis = GenesisConfig::load_from_file(path)?;
+            if genesis.chain_id != cfg.chain_id.as_str() {
+                return Err(NodeError::InvalidGenesis(format!(
+                    "genesis chain_id '{}' does not match node chain_id '{}'",
+                    genesis.chain_id,
+                    cfg.chain_id.as_str()
+                )));
+            }
+            Some(genesis)
+        }
+        None => None,
+    };
+    let genesis_hash = genesis_config
+        .as_ref()
+        .map(GenesisConfig::canonical_genesis_hash)
+        .transpose()?;
+    let (store, validator) = crate::bootstrap_node_with_genesis_identity(
+        &cfg,
+        None,
+        None,
+        genesis_hash.as_deref(),
+        true,
+    )?;
     let data_dir = cfg.data_dir.as_ref().ok_or(NodeError::MissingDataDir)?;
     let p2p_identity = load_or_create_p2p_identity(&data_dir.join(DEFAULT_P2P_KEY_FILE))?;
     info!(
@@ -2599,19 +2668,10 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
     );
 
     let (model, genesis_validators, genesis_target_block_time_ms, genesis_hash) =
-        match &cfg.genesis_file {
-            Some(path) => {
-                let genesis = GenesisConfig::load_from_file(path)?;
-                if genesis.chain_id != cfg.chain_id.as_str() {
-                    return Err(NodeError::InvalidGenesis(format!(
-                        "genesis chain_id '{}' does not match node chain_id '{}'",
-                        genesis.chain_id,
-                        cfg.chain_id.as_str()
-                    )));
-                }
+        match genesis_config {
+            Some(genesis) => {
                 let vals = genesis.validators.clone();
                 let block_time_ms = genesis.target_block_time_ms;
-                let hash_hex = genesis.canonical_genesis_hash()?;
                 if block_time_ms != cfg.block_interval_ms {
                     warn!(
                         node_id = %cfg.node_id,
@@ -2624,7 +2684,7 @@ pub async fn run_node_daemon(config: NodeConfig, serve_metrics: bool) -> Result<
                     Some(genesis.to_quorum_model()?),
                     vals,
                     Some(block_time_ms),
-                    Some(hash_hex),
+                    genesis_hash,
                 )
             }
             None => (None, Vec::new(), None, None),
@@ -3220,6 +3280,112 @@ mod daemon_tests {
                 "deterministic injected persistence failure".into(),
             ))
         }
+    }
+
+    fn sample_genesis_config() -> GenesisConfig {
+        GenesisConfig {
+            chain_id: "kyrax-aud006-test".to_string(),
+            target_block_time_ms: 250,
+            validators: (1..=4)
+                .map(|i| GenesisValidator {
+                    id: format!("validator-{i}"),
+                    address: format!("kyx1_{}", format!("{i:02x}").repeat(32)),
+                    voting_power: 100,
+                })
+                .collect(),
+        }
+    }
+
+    fn genesis_test_store_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "kyrax_genesis_identity_{label}_{}_{}",
+                std::process::id(),
+                now_ms()
+            ))
+            .join("node_state.stg")
+    }
+
+    #[test]
+    fn genesis_identity_accepts_same_genesis_restart_and_rejects_g02_g03_g04_changes() {
+        let path = genesis_test_store_path("restart");
+        let genesis = sample_genesis_config();
+        let original_hash = genesis.canonical_genesis_hash().unwrap();
+
+        {
+            let mut store = AtomicFileStorage::open(&path).unwrap();
+            ensure_genesis_identity(&mut store, Some(&original_hash)).unwrap();
+        }
+
+        {
+            let mut reopened = AtomicFileStorage::open(&path).unwrap();
+            ensure_genesis_identity(&mut reopened, Some(&original_hash)).unwrap();
+
+            let mut changed_power = genesis.clone();
+            changed_power.validators[0].voting_power += 1;
+            let changed_power_hash = changed_power.canonical_genesis_hash().unwrap();
+            assert_ne!(original_hash, changed_power_hash);
+            assert!(matches!(
+                ensure_genesis_identity(&mut reopened, Some(&changed_power_hash)),
+                Err(NodeError::InvalidGenesis(_))
+            ));
+
+            let mut changed_address = genesis.clone();
+            changed_address.validators[0].address = format!("kyx1_{}", "ff".repeat(32));
+            let changed_address_hash = changed_address.canonical_genesis_hash().unwrap();
+            assert_ne!(original_hash, changed_address_hash);
+            assert!(matches!(
+                ensure_genesis_identity(&mut reopened, Some(&changed_address_hash)),
+                Err(NodeError::InvalidGenesis(_))
+            ));
+
+            let mut changed_block_time = genesis.clone();
+            changed_block_time.target_block_time_ms += 1;
+            let changed_block_time_hash = changed_block_time.canonical_genesis_hash().unwrap();
+            assert_ne!(original_hash, changed_block_time_hash);
+            assert!(matches!(
+                ensure_genesis_identity(&mut reopened, Some(&changed_block_time_hash)),
+                Err(NodeError::InvalidGenesis(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn genesis_identity_rejects_nonempty_legacy_store_without_pin() {
+        let path = genesis_test_store_path("legacy");
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        store
+            .apply_batch(vec![BatchOp::Put {
+                namespace: StorageNamespace::Metadata,
+                key: b"meta:legacy_record".to_vec(),
+                value: b"existing-state".to_vec(),
+            }])
+            .unwrap();
+
+        let hash = sample_genesis_config().canonical_genesis_hash().unwrap();
+        assert!(matches!(
+            ensure_genesis_identity(&mut store, Some(&hash)),
+            Err(NodeError::InvalidGenesis(_))
+        ));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn genesis_identity_rejects_removing_configured_genesis_file() {
+        let path = genesis_test_store_path("missing_file");
+        let mut store = AtomicFileStorage::open(&path).unwrap();
+        let hash = sample_genesis_config().canonical_genesis_hash().unwrap();
+        ensure_genesis_identity(&mut store, Some(&hash)).unwrap();
+
+        assert!(matches!(
+            ensure_genesis_identity(&mut store, None),
+            Err(NodeError::InvalidGenesis(_))
+        ));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
